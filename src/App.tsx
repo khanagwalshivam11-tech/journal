@@ -600,6 +600,82 @@ export default function App() {
     setSelectedPhaseFilter(null);
   };
 
+  // Handler: Update / Rename Phase record (Test & User custom adjustments)
+  const handleUpdatePhase = (updatedPhase: PhaseRecord) => {
+    if (!activeAccount) return;
+    setAccounts(prev => prev.map(a => {
+      if (a.id !== activeAccount.id) return a;
+      const updatedPhases = (a.phases || []).map(p => p.id === updatedPhase.id ? updatedPhase : p);
+      const isCurrentActive = a.currentPhaseId === updatedPhase.id;
+      return {
+        ...a,
+        phases: updatedPhases,
+        ...(isCurrentActive ? {
+          phase: updatedPhase.phaseType,
+          startingBalance: updatedPhase.startingBalance,
+          profitTargetPct: updatedPhase.profitTargetPct,
+          ddlPct: updatedPhase.ddlPct,
+          maxDlPct: updatedPhase.maxDlPct,
+          maxDlBasis: updatedPhase.maxDlBasis || a.maxDlBasis,
+        } : {})
+      };
+    }));
+  };
+
+  // Handler: Delete Phase record
+  const handleDeletePhase = (phaseId: string, reassignTrades: boolean) => {
+    if (!activeAccount) return;
+    const remainingPhases = (activeAccount.phases || []).filter(p => p.id !== phaseId);
+    
+    let finalPhases = remainingPhases;
+    let nextCurrentPhaseId = activeAccount.currentPhaseId;
+    if (finalPhases.length === 0) {
+      const fallbackPhase: PhaseRecord = {
+        id: uid(),
+        accountId: activeAccount.id,
+        phaseType: activeAccount.type === "prop" ? "Evaluation" : "Personal",
+        status: "ACTIVE",
+        startingBalance: activeAccount.startingBalance,
+        profitTargetPct: activeAccount.type === "prop" ? 8 : null,
+        ddlPct: activeAccount.ddlPct,
+        maxDlPct: activeAccount.maxDlPct,
+        maxDlBasis: activeAccount.maxDlBasis || "initial",
+        startDate: new Date().toISOString().slice(0, 10),
+      };
+      finalPhases = [fallbackPhase];
+      nextCurrentPhaseId = fallbackPhase.id;
+    } else if (activeAccount.currentPhaseId === phaseId) {
+      nextCurrentPhaseId = finalPhases[finalPhases.length - 1].id;
+    }
+
+    const currentActivePhaseRecord = finalPhases.find(p => p.id === nextCurrentPhaseId) || finalPhases[0];
+
+    setAccounts(prev => prev.map(a => {
+      if (a.id !== activeAccount.id) return a;
+      return {
+        ...a,
+        phase: currentActivePhaseRecord?.phaseType || "Evaluation",
+        currentPhaseId: nextCurrentPhaseId,
+        phases: finalPhases,
+      };
+    }));
+
+    if (reassignTrades) {
+      setTrades(prev => prev.map(t => {
+        if (t.accountId === activeAccount.id && t.phaseId === phaseId) {
+          return { ...t, phaseId: nextCurrentPhaseId };
+        }
+        return t;
+      }));
+    } else {
+      setTrades(prev => prev.filter(t => !(t.accountId === activeAccount.id && t.phaseId === phaseId)));
+    }
+
+    if (selectedPhaseFilter === phaseId) {
+      setSelectedPhaseFilter(null);
+    }
+  };
+
   // Filter trades for the active account
   const accountTrades = useMemo(() => trades.filter(t => t.accountId === activeAccountId), [trades, activeAccountId]);
 
@@ -1295,6 +1371,8 @@ export default function App() {
                   setSelectedPhaseFilter(pId);
                   if (pId) setTradeViewMode("active_phase");
                 }}
+                onUpdatePhase={handleUpdatePhase}
+                onDeletePhase={handleDeletePhase}
               />
             )}
 
