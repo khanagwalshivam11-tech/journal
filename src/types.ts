@@ -1,6 +1,28 @@
+export interface PhaseRecord {
+  id: string;
+  accountId: string;
+  phaseType: "Evaluation" | "Verification" | "Funded" | "Personal" | string;
+  status: "ACTIVE" | "PASSED" | "BREACHED";
+  startingBalance: number;
+  profitTargetPct?: number | null;
+  ddlPct?: number | null;
+  maxDlPct?: number | null;
+  maxDlBasis?: string;
+  startDate: string;
+  endDate?: string;
+  passedAt?: string;
+  breachedAt?: string;
+  breachReason?: string;
+  finalPnL?: number;
+  finalReturnPct?: number;
+  tradesCount?: number;
+  tradingDaysCount?: number;
+}
+
 export interface Trade {
   id: string;
   accountId: string;
+  phaseId?: string;
   date: string;
   symbol: string;
   direction: "long" | "short";
@@ -30,6 +52,8 @@ export interface Account {
   profitTargetPct?: number | null;
   maxDlBasis?: string;
   phase?: string;
+  currentPhaseId?: string;
+  phases?: PhaseRecord[];
 }
 
 export interface Routine {

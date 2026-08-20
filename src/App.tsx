@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react";
-import { Trade, Account } from "./types";
+import { Trade, Account, PhaseRecord } from "./types";
 import { TradeScreenshotModal } from "./components/TradeScreenshotModal";
 import { RoutineTracker } from "./components/RoutineTracker";
 import { TradeCalendar } from "./components/TradeCalendar";
 import { DailyQuoteBanner } from "./components/DailyQuoteBanner";
 import { ConfirmDeleteModal } from "./components/ConfirmDeleteModal";
+import { PhaseHistory } from "./components/PhaseHistory";
+import { PhasePassedModal, PhaseBreachedBanner } from "./components/PhaseNotificationModals";
 
 const STRATEGIES = ["Breakout","Pullback","Reversal","Momentum","Scalp","Swing","News","FVG","SMC","Volume","Liquidity","Other"];
 const SESSIONS = ["Asian","London","New York","London/NY Overlap","Other"];
@@ -62,11 +64,12 @@ function computePnL(t: Trade){ const g = t.direction==="long" ? (t.exit-t.entry)
 function computeR(t: Trade,pnl: number){ if(!t.stop || t.stop===t.entry) return null; const risk=Math.abs(t.entry-t.stop)*t.qty; if(risk<=0) return null; return pnl/risk; }
 function computePlannedR(t: Trade){ if(t.stop==null||t.takeProfit==null||t.stop===t.entry) return null; const risk=Math.abs(t.entry-t.stop); const reward=Math.abs(t.takeProfit-t.entry); if(risk<=0) return null; return reward/risk; }
 
-function computePropStats(account: Account | null, accountTrades: Trade[]) {
+function computePropStats(account: Account | null, activePhase: PhaseRecord | null, phaseTrades: Trade[]) {
   if (!account) return null;
-  const sorted = [...accountTrades].sort((a,b)=>a.date.localeCompare(b.date));
-  let runningBalance = account.startingBalance;
-  let peakBalance = account.startingBalance;
+  const startingBalance = activePhase?.startingBalance || account.startingBalance || 10000;
+  const sorted = [...phaseTrades].sort((a,b)=>a.date.localeCompare(b.date));
+  let runningBalance = startingBalance;
+  let peakBalance = startingBalance;
   let maxDrawdownAmount = 0;
   const dailyAgg: Record<string, { pnl: number; startBalance: number; endBalance?: number }> = {};
   const dailyOrder: string[] = [];
@@ -82,10 +85,14 @@ function computePropStats(account: Account | null, accountTrades: Trade[]) {
   });
   const currentBalance = runningBalance;
   const currentDrawdown = Math.max(0, peakBalance - currentBalance);
-  const maxDlBasisAmount = account.maxDlBasis === "trailing" ? peakBalance : account.startingBalance;
-  const maxDlAllowed = account.maxDlPct ? maxDlBasisAmount * (account.maxDlPct/100) : null;
+  const maxDlBasis = activePhase?.maxDlBasis || account.maxDlBasis || "initial";
+  const maxDlPct = activePhase?.maxDlPct ?? account.maxDlPct;
+  const maxDlBasisAmount = maxDlBasis === "trailing" ? peakBalance : startingBalance;
+  const maxDlAllowed = maxDlPct ? maxDlBasisAmount * (maxDlPct/100) : null;
   const maxDlBreached = maxDlAllowed != null && currentDrawdown > maxDlAllowed;
-  const dailyLossLimit = account.ddlPct ? account.startingBalance * (account.ddlPct/100) : null;
+
+  const ddlPct = activePhase?.ddlPct ?? account.ddlPct;
+  const dailyLossLimit = ddlPct ? startingBalance * (ddlPct/100) : null;
   const dailyBreaches: Array<{date: string, lossUsed: number}> = [];
   dailyOrder.forEach(date => {
     const day = dailyAgg[date];
@@ -95,9 +102,30 @@ function computePropStats(account: Account | null, accountTrades: Trade[]) {
   const todayStr = new Date().toISOString().slice(0,10);
   const today = dailyAgg[todayStr] || { pnl: 0 };
   const todayLossUsed = Math.max(0, -today.pnl);
-  const profitTargetAmount = account.profitTargetPct ? account.startingBalance*(account.profitTargetPct/100) : null;
-  const profitProgressAmount = currentBalance - account.startingBalance;
-  return { currentBalance, peakBalance, currentDrawdown, maxDrawdownAmount, dailyLossLimit, todayLossUsed, dailyBreaches, maxDlAllowed, maxDlBreached, profitTargetAmount, profitProgressAmount };
+  const todayBreached = dailyLossLimit != null && todayLossUsed > dailyLossLimit;
+
+  const profitTargetPct = activePhase?.profitTargetPct ?? account.profitTargetPct;
+  const profitTargetAmount = profitTargetPct ? startingBalance * (profitTargetPct/100) : null;
+  const profitProgressAmount = currentBalance - startingBalance;
+  const tradingDaysCount = new Set(phaseTrades.map(t => t.date)).size;
+
+  return {
+    currentBalance,
+    peakBalance,
+    currentDrawdown,
+    maxDrawdownAmount,
+    dailyLossLimit,
+    todayLossUsed,
+    dailyBreaches,
+    todayBreached,
+    maxDlAllowed,
+    maxDlBreached,
+    profitTargetAmount,
+    profitProgressAmount,
+    profitTargetPct,
+    tradingDaysCount,
+    startingBalance,
+  };
 }
 
 const emptyForm = { date: new Date().toISOString().slice(0,10), symbol:"", direction:"long" as const, entry:"", exit:"", qty:"", stop:"", takeProfit:"", fees:"", strategies:[] as string[], session:"", notes:"", imageUrl:"" };
@@ -229,23 +257,83 @@ export default function App() {
   const [search, setSearch] = useState("");
   const [error, setError] = useState("");
 
+  // Phase management state
+  const [selectedPhaseFilter, setSelectedPhaseFilter] = useState<string | null>(null);
+  const [tradeViewMode, setTradeViewMode] = useState<"active_phase" | "all_trades">("active_phase");
+  const [passedNotification, setPassedNotification] = useState<{
+    isOpen: boolean;
+    phaseName: string;
+    nextPhaseName: string;
+  } | null>(null);
+
+  // Load from localStorage with migration
   useEffect(() => {
     let loadedAccounts: Account[] = [];
     let loadedTrades: Trade[] = [];
     try { const raw = localStorage.getItem(ACCOUNTS_KEY); if (raw) loadedAccounts = JSON.parse(raw); } catch(e) {}
     try { const raw = localStorage.getItem(TRADES_KEY); if (raw) loadedTrades = JSON.parse(raw); } catch(e) {}
     if (loadedAccounts.length === 0) {
-      loadedAccounts = [{ id:"acc_default", name:"Personal", type:"personal", startingBalance:10000, ddlPct:null, maxDlPct:null, profitTargetPct:null, maxDlBasis:"initial", phase:"" }];
+      loadedAccounts = [{
+        id: "acc_default",
+        name: "Personal",
+        type: "personal",
+        startingBalance: 10000,
+        ddlPct: null,
+        maxDlPct: null,
+        profitTargetPct: null,
+        maxDlBasis: "initial",
+        phase: "",
+      }];
     }
-    const migratedTrades = loadedTrades.map(t => ({
-      ...t, accountId: t.accountId || loadedAccounts[0].id,
-      strategies: Array.isArray(t.strategies) ? t.strategies : (t.strategy ? [t.strategy] : []),
-      takeProfit: t.takeProfit === undefined ? null : t.takeProfit,
-      session: t.session || "",
-      imageUrl: t.imageUrl || "",
-    }));
-    setAccounts(loadedAccounts);
-    setActiveAccountId(loadedAccounts[0].id);
+
+    // Migrate accounts to guarantee phases array and currentPhaseId
+    const migratedAccounts: Account[] = loadedAccounts.map(a => {
+      let phases = a.phases || [];
+      let currentPhaseId = a.currentPhaseId;
+      if (!phases || phases.length === 0) {
+        const pType = a.phase || (a.type === "prop" ? "Evaluation" : "Personal");
+        const initPhase: PhaseRecord = {
+          id: `${a.id}_phase_1`,
+          accountId: a.id,
+          phaseType: pType,
+          status: "ACTIVE",
+          startingBalance: a.startingBalance,
+          profitTargetPct: a.profitTargetPct != null ? a.profitTargetPct : (pType === "Verification" ? 5 : (a.type === "prop" ? 8 : null)),
+          ddlPct: a.ddlPct,
+          maxDlPct: a.maxDlPct,
+          maxDlBasis: a.maxDlBasis || "initial",
+          startDate: new Date().toISOString().slice(0, 10),
+        };
+        phases = [initPhase];
+        currentPhaseId = initPhase.id;
+      }
+      if (!currentPhaseId && phases.length > 0) {
+        currentPhaseId = phases[phases.length - 1].id;
+      }
+      return {
+        ...a,
+        phase: a.phase || (a.type === "prop" ? "Evaluation" : ""),
+        currentPhaseId,
+        phases,
+      };
+    });
+
+    const migratedTrades = loadedTrades.map(t => {
+      const acc = migratedAccounts.find(a => a.id === (t.accountId || migratedAccounts[0].id));
+      const phaseId = t.phaseId || acc?.currentPhaseId || acc?.phases?.[0]?.id;
+      return {
+        ...t,
+        accountId: t.accountId || migratedAccounts[0].id,
+        phaseId,
+        strategies: Array.isArray(t.strategies) ? t.strategies : (t.strategy ? [t.strategy] : []),
+        takeProfit: t.takeProfit === undefined ? null : t.takeProfit,
+        session: t.session || "",
+        imageUrl: t.imageUrl || "",
+      };
+    });
+
+    setAccounts(migratedAccounts);
+    setActiveAccountId(migratedAccounts[0].id);
     setTrades(migratedTrades as Trade[]);
     setLoaded(true);
   }, []);
@@ -254,6 +342,17 @@ export default function App() {
   useEffect(() => { if (!loaded) return; try { localStorage.setItem(TRADES_KEY, JSON.stringify(trades)); } catch(e){ setError("Could not save trades."); } }, [trades, loaded]);
 
   const activeAccount = useMemo(() => accounts.find(a => a.id === activeAccountId) || null, [accounts, activeAccountId]);
+
+  // Determine active phase for current active account
+  const activePhase = useMemo<PhaseRecord | null>(() => {
+    if (!activeAccount) return null;
+    if (!activeAccount.phases || activeAccount.phases.length === 0) return null;
+    if (activeAccount.currentPhaseId) {
+      const found = activeAccount.phases.find(p => p.id === activeAccount.currentPhaseId);
+      if (found) return found;
+    }
+    return activeAccount.phases[activeAccount.phases.length - 1];
+  }, [activeAccount]);
 
   const resetForm = () => { setForm(emptyForm); setEditingId(null); setFormOpen(false); };
   const toggleFormStrategy = (s: string) => setForm(p => ({...p, strategies: p.strategies.includes(s) ? p.strategies.filter(x=>x!==s) : [...p.strategies, s]}));
@@ -274,10 +373,24 @@ export default function App() {
     const entry = parseFloat(form.entry), exit = parseFloat(form.exit), qty = parseFloat(form.qty);
     if (!form.symbol.trim() || isNaN(entry) || isNaN(exit) || isNaN(qty) || qty<=0) { setError("Symbol, entry, exit, and a positive quantity are required."); return; }
     setError("");
+    const targetPhaseId = editingId
+      ? (trades.find(t => t.id === editingId)?.phaseId || activePhase?.id)
+      : (activePhase?.id || undefined);
+
     const payload: Trade = {
-      id: editingId || uid(), accountId: activeAccountId || "acc_default", date: form.date, symbol: form.symbol.trim().toUpperCase(), direction: form.direction,
-      entry, exit, qty, stop: form.stop==="" ? null : parseFloat(form.stop), takeProfit: form.takeProfit==="" ? null : parseFloat(form.takeProfit),
-      fees: form.fees==="" ? 0 : parseFloat(form.fees), strategies: form.strategies.length ? form.strategies : ["Other"], session: form.session||"", notes: form.notes.trim(),
+      id: editingId || uid(),
+      accountId: activeAccountId || "acc_default",
+      phaseId: targetPhaseId,
+      date: form.date,
+      symbol: form.symbol.trim().toUpperCase(),
+      direction: form.direction,
+      entry, exit, qty,
+      stop: form.stop==="" ? null : parseFloat(form.stop),
+      takeProfit: form.takeProfit==="" ? null : parseFloat(form.takeProfit),
+      fees: form.fees==="" ? 0 : parseFloat(form.fees),
+      strategies: form.strategies.length ? form.strategies : ["Other"],
+      session: form.session||"",
+      notes: form.notes.trim(),
       imageUrl: form.imageUrl || "",
     };
     setTrades(prev => editingId ? prev.map(t => t.id===editingId ? payload : t) : [...prev, payload]);
@@ -298,18 +411,117 @@ export default function App() {
       profitTargetPct: a.profitTargetPct==null?"":String(a.profitTargetPct), maxDlBasis: a.maxDlBasis||"initial", phase: a.phase||"" });
     setEditingAccountId(a.id); setAccountFormOpen(true);
   };
+
   const handleAccountSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const startingBalance = parseFloat(accountForm.startingBalance);
     if (!accountForm.name.trim() || isNaN(startingBalance) || startingBalance<=0) { setError("Account name and a positive starting balance are required."); return; }
     setError("");
-    const payload: Account = { id: editingAccountId || uid(), name: accountForm.name.trim(), type: accountForm.type, startingBalance,
-      ddlPct: accountForm.ddlPct===""?null:parseFloat(accountForm.ddlPct), maxDlPct: accountForm.maxDlPct===""?null:parseFloat(accountForm.maxDlPct),
-      profitTargetPct: accountForm.profitTargetPct===""?null:parseFloat(accountForm.profitTargetPct), maxDlBasis: accountForm.maxDlBasis, phase: accountForm.phase };
-    if (editingAccountId) setAccounts(prev => prev.map(a => a.id===editingAccountId ? payload : a));
-    else { setAccounts(prev => [...prev, payload]); setActiveAccountId(payload.id); }
+
+    const ddlPct = accountForm.ddlPct === "" ? null : parseFloat(accountForm.ddlPct);
+    const maxDlPct = accountForm.maxDlPct === "" ? null : parseFloat(accountForm.maxDlPct);
+    const profitTargetPct = accountForm.profitTargetPct === "" ? null : parseFloat(accountForm.profitTargetPct);
+    const chosenPhase = accountForm.phase || (accountForm.type === "prop" ? "Evaluation" : "");
+
+    if (editingAccountId) {
+      const existingAcc = accounts.find(a => a.id === editingAccountId);
+      if (!existingAcc) return;
+
+      let updatedPhases = [...(existingAcc.phases || [])];
+      let nextPhaseId = existingAcc.currentPhaseId;
+
+      // Handle phase changes (Test D & Test E)
+      if (accountForm.type === "prop" && chosenPhase && chosenPhase !== existingAcc.phase) {
+        // If switching from Evaluation to Verification or vice versa manually
+        const currentP = updatedPhases.find(p => p.id === existingAcc.currentPhaseId);
+        if (currentP && currentP.status === "ACTIVE") {
+          currentP.status = "PASSED";
+          currentP.endDate = new Date().toISOString().slice(0, 10);
+        }
+
+        const newPhaseRecord: PhaseRecord = {
+          id: uid(),
+          accountId: existingAcc.id,
+          phaseType: chosenPhase,
+          status: "ACTIVE",
+          startingBalance,
+          profitTargetPct: chosenPhase === "Verification" ? (profitTargetPct ?? 5) : (chosenPhase === "Evaluation" ? (profitTargetPct ?? 8) : profitTargetPct),
+          ddlPct,
+          maxDlPct,
+          maxDlBasis: accountForm.maxDlBasis,
+          startDate: new Date().toISOString().slice(0, 10),
+        };
+        updatedPhases.push(newPhaseRecord);
+        nextPhaseId = newPhaseRecord.id;
+      } else if (existingAcc.currentPhaseId) {
+        // Just update params on current active phase
+        updatedPhases = updatedPhases.map(p => {
+          if (p.id === existingAcc.currentPhaseId) {
+            return {
+              ...p,
+              startingBalance,
+              profitTargetPct,
+              ddlPct,
+              maxDlPct,
+              maxDlBasis: accountForm.maxDlBasis,
+            };
+          }
+          return p;
+        });
+      }
+
+      const payload: Account = {
+        id: editingAccountId,
+        name: accountForm.name.trim(),
+        type: accountForm.type,
+        startingBalance,
+        ddlPct,
+        maxDlPct,
+        profitTargetPct,
+        maxDlBasis: accountForm.maxDlBasis,
+        phase: chosenPhase,
+        currentPhaseId: nextPhaseId,
+        phases: updatedPhases,
+      };
+
+      setAccounts(prev => prev.map(a => a.id === editingAccountId ? payload : a));
+    } else {
+      // New account creation
+      const newAccId = uid();
+      const initPhaseId = uid();
+      const initPhaseRecord: PhaseRecord = {
+        id: initPhaseId,
+        accountId: newAccId,
+        phaseType: chosenPhase || (accountForm.type === "prop" ? "Evaluation" : "Personal"),
+        status: "ACTIVE",
+        startingBalance,
+        profitTargetPct: chosenPhase === "Verification" ? (profitTargetPct ?? 5) : (accountForm.type === "prop" ? (profitTargetPct ?? 8) : profitTargetPct),
+        ddlPct,
+        maxDlPct,
+        maxDlBasis: accountForm.maxDlBasis,
+        startDate: new Date().toISOString().slice(0, 10),
+      };
+
+      const payload: Account = {
+        id: newAccId,
+        name: accountForm.name.trim(),
+        type: accountForm.type,
+        startingBalance,
+        ddlPct,
+        maxDlPct,
+        profitTargetPct,
+        maxDlBasis: accountForm.maxDlBasis,
+        phase: chosenPhase,
+        currentPhaseId: initPhaseId,
+        phases: [initPhaseRecord],
+      };
+
+      setAccounts(prev => [...prev, payload]);
+      setActiveAccountId(payload.id);
+    }
     resetAccountForm();
   };
+
   const deleteAccount = (id: string) => {
     if (accounts.length<=1) return;
     if (!window.confirm("Delete this account and all its logged trades? This can't be undone.")) return;
@@ -317,8 +529,208 @@ export default function App() {
     setTrades(prev => prev.filter(t=>t.accountId!==id));
   };
 
-  const accountTrades = useMemo(() => trades.filter(t=>t.accountId===activeAccountId), [trades, activeAccountId]);
-  const enriched = useMemo(() => accountTrades.map(t => { const pnl = computePnL(t); return {...t, pnl, r: computeR(t,pnl), plannedR: computePlannedR(t)}; }), [accountTrades]);
+  // Handler: Start New Evaluation after Breach
+  const handleStartNewEvaluation = () => {
+    if (!activeAccount) return;
+    const freshEvalPhase: PhaseRecord = {
+      id: uid(),
+      accountId: activeAccount.id,
+      phaseType: "Evaluation",
+      status: "ACTIVE",
+      startingBalance: activeAccount.startingBalance,
+      profitTargetPct: 8,
+      ddlPct: activeAccount.ddlPct,
+      maxDlPct: activeAccount.maxDlPct,
+      maxDlBasis: activeAccount.maxDlBasis || "initial",
+      startDate: new Date().toISOString().slice(0, 10),
+    };
+    setAccounts(prev => prev.map(a => {
+      if (a.id !== activeAccount.id) return a;
+      return {
+        ...a,
+        phase: "Evaluation",
+        profitTargetPct: 8,
+        currentPhaseId: freshEvalPhase.id,
+        phases: [...(a.phases || []), freshEvalPhase],
+      };
+    }));
+    setSelectedPhaseFilter(null);
+  };
+
+  // Handler: Quick manual phase switcher (Test D, Test E)
+  const handleSwitchPhase = (targetPhaseType: string) => {
+    if (!activeAccount || activeAccount.type !== "prop") return;
+    if (activePhase && activePhase.phaseType === targetPhaseType && activePhase.status === "ACTIVE") {
+      // Test E: Already in this phase, do nothing!
+      return;
+    }
+
+    const currentP = (activeAccount.phases || []).find(p => p.id === activeAccount.currentPhaseId);
+    const updatedPhases = (activeAccount.phases || []).map(p => {
+      if (p.id === activeAccount.currentPhaseId && p.status === "ACTIVE") {
+        return { ...p, status: "PASSED" as const, endDate: new Date().toISOString().slice(0, 10) };
+      }
+      return p;
+    });
+
+    const targetPct = targetPhaseType === "Verification" ? 5 : (targetPhaseType === "Evaluation" ? 8 : null);
+    const newPhase: PhaseRecord = {
+      id: uid(),
+      accountId: activeAccount.id,
+      phaseType: targetPhaseType,
+      status: "ACTIVE",
+      startingBalance: activeAccount.startingBalance,
+      profitTargetPct: targetPct,
+      ddlPct: activeAccount.ddlPct,
+      maxDlPct: activeAccount.maxDlPct,
+      maxDlBasis: activeAccount.maxDlBasis || "initial",
+      startDate: new Date().toISOString().slice(0, 10),
+    };
+
+    setAccounts(prev => prev.map(a => {
+      if (a.id !== activeAccount.id) return a;
+      return {
+        ...a,
+        phase: targetPhaseType,
+        profitTargetPct: targetPct,
+        currentPhaseId: newPhase.id,
+        phases: [...updatedPhases, newPhase],
+      };
+    }));
+    setSelectedPhaseFilter(null);
+  };
+
+  // Filter trades for the active account
+  const accountTrades = useMemo(() => trades.filter(t => t.accountId === activeAccountId), [trades, activeAccountId]);
+
+  // Filter trades for the active phase (for prop stats and fresh phase metrics)
+  const activePhaseTrades = useMemo(() => {
+    if (!activeAccount || activeAccount.type !== "prop" || !activePhase) return accountTrades;
+    return accountTrades.filter(t => t.phaseId ? t.phaseId === activePhase.id : true);
+  }, [accountTrades, activeAccount, activePhase]);
+
+  // Enriched active phase trades for prop risk calculation
+  const enrichedActivePhaseTrades = useMemo(() =>
+    activePhaseTrades.map(t => {
+      const pnl = computePnL(t);
+      return { ...t, pnl, r: computeR(t, pnl), plannedR: computePlannedR(t) };
+    }),
+    [activePhaseTrades]
+  );
+
+  // Compute Prop Stats for current active phase
+  const propStats = useMemo(() =>
+    computePropStats(activeAccount, activePhase, enrichedActivePhaseTrades),
+    [activeAccount, activePhase, enrichedActivePhaseTrades]
+  );
+
+  // Automatic Phase Progression & Breach Tracking
+  useEffect(() => {
+    if (!activeAccount || activeAccount.type !== "prop" || !activePhase) return;
+    if (activePhase.status !== "ACTIVE") return;
+
+    // 1. Check Automatic Progression (Evaluation -> Verification, Verification -> Funded)
+    if (
+      propStats &&
+      propStats.profitTargetAmount != null &&
+      propStats.profitTargetAmount > 0 &&
+      propStats.profitProgressAmount >= propStats.profitTargetAmount
+    ) {
+      if (activePhase.phaseType === "Evaluation") {
+        const newVerifPhase: PhaseRecord = {
+          id: uid(),
+          accountId: activeAccount.id,
+          phaseType: "Verification",
+          status: "ACTIVE",
+          startingBalance: activeAccount.startingBalance,
+          profitTargetPct: 5,
+          ddlPct: activeAccount.ddlPct,
+          maxDlPct: activeAccount.maxDlPct,
+          maxDlBasis: activeAccount.maxDlBasis || "initial",
+          startDate: new Date().toISOString().slice(0, 10),
+        };
+
+        setAccounts(prev => prev.map(a => {
+          if (a.id !== activeAccount.id) return a;
+          const updatedPhases = (a.phases || []).map(p =>
+            p.id === activePhase.id
+              ? { ...p, status: "PASSED" as const, passedAt: new Date().toISOString(), endDate: new Date().toISOString().slice(0, 10) }
+              : p
+          );
+          return {
+            ...a,
+            phase: "Verification",
+            profitTargetPct: 5,
+            currentPhaseId: newVerifPhase.id,
+            phases: [...updatedPhases, newVerifPhase],
+          };
+        }));
+
+        setPassedNotification({
+          isOpen: true,
+          phaseName: "Evaluation",
+          nextPhaseName: "Verification",
+        });
+        setSelectedPhaseFilter(null);
+        return;
+      } else if (activePhase.phaseType === "Verification") {
+        setAccounts(prev => prev.map(a => {
+          if (a.id !== activeAccount.id) return a;
+          const updatedPhases = (a.phases || []).map(p =>
+            p.id === activePhase.id
+              ? { ...p, status: "PASSED" as const, passedAt: new Date().toISOString(), endDate: new Date().toISOString().slice(0, 10) }
+              : p
+          );
+          return {
+            ...a,
+            phase: "Funded",
+            phases: updatedPhases,
+          };
+        }));
+
+        setPassedNotification({
+          isOpen: true,
+          phaseName: "Verification",
+          nextPhaseName: "Funded Account",
+        });
+        setSelectedPhaseFilter(null);
+        return;
+      }
+    }
+
+    // 2. Check Breach (Max drawdown or Daily loss)
+    if (propStats && (propStats.maxDlBreached || propStats.todayBreached)) {
+      const breachReason = propStats.maxDlBreached
+        ? "Max drawdown limit breached"
+        : "Daily loss limit breached";
+
+      setAccounts(prev => prev.map(a => {
+        if (a.id !== activeAccount.id) return a;
+        const updatedPhases = (a.phases || []).map(p =>
+          p.id === activePhase.id
+            ? { ...p, status: "BREACHED" as const, breachedAt: new Date().toISOString(), breachReason }
+            : p
+        );
+        return {
+          ...a,
+          phases: updatedPhases,
+        };
+      }));
+    }
+  }, [propStats, activeAccount, activePhase]);
+
+  // Determine which trades to display across dashboard charts and table
+  const displayedTrades = useMemo(() => {
+    if (selectedPhaseFilter) {
+      return accountTrades.filter(t => t.phaseId === selectedPhaseFilter);
+    }
+    if (activeAccount?.type === "prop" && tradeViewMode === "active_phase" && activePhase) {
+      return activePhaseTrades;
+    }
+    return accountTrades;
+  }, [accountTrades, selectedPhaseFilter, activeAccount, tradeViewMode, activePhase, activePhaseTrades]);
+
+  const enriched = useMemo(() => displayedTrades.map(t => { const pnl = computePnL(t); return {...t, pnl, r: computeR(t,pnl), plannedR: computePlannedR(t)}; }), [displayedTrades]);
 
   const stats = useMemo(() => {
     if (!enriched.length) return null;
@@ -343,8 +755,6 @@ export default function App() {
     }));
     return {totalPnL, winRate, profitFactor, expectancy, best, worst, streak, streakType, equity, byStrategy: Object.values(byStrategy).sort((a,b)=>b.pnl-a.pnl), wins: wins.length, losses: losses.length};
   }, [enriched]);
-
-  const propStats = useMemo(() => computePropStats(activeAccount, enriched), [activeAccount, enriched]);
 
   const filtered = useMemo(() => {
     let list = enriched;
@@ -467,23 +877,39 @@ export default function App() {
           <>
             {/* Accounts Bar */}
             <div style={{display:"flex",gap:10,overflowX:"auto",paddingBottom:4,marginBottom:18}}>
-              {accounts.map(a => (
-                <div key={a.id} className={`tj-acc-pill ${a.id===activeAccountId?"active":""}`} onClick={()=>setActiveAccountId(a.id)}>
-                  <div>
-                    <div style={{fontSize:13,fontWeight:600}}>{a.name}</div>
-                    <div style={{display:"flex",gap:5,marginTop:2}}>
-                      <span className="tj-badge" style={{background:a.type==="prop"?C.blueSoft:"#1f2937", color:a.type==="prop"?C.blue:C.muted}}>{a.type==="prop"?"Prop firm":"Personal"}</span>
-                      {a.phase && <span className="tj-badge" style={{background:C.amberSoft,color:C.amber}}>{a.phase}</span>}
+              {accounts.map(a => {
+                const aActivePhase = (a.phases || []).find(p => p.id === a.currentPhaseId) || (a.phases || [])[(a.phases || []).length - 1];
+                const isBreached = aActivePhase?.status === "BREACHED";
+                const isPassed = aActivePhase?.status === "PASSED";
+
+                return (
+                  <div key={a.id} className={`tj-acc-pill ${a.id===activeAccountId?"active":""}`} onClick={()=>setActiveAccountId(a.id)}>
+                    <div>
+                      <div style={{fontSize:13,fontWeight:600}}>{a.name}</div>
+                      <div style={{display:"flex",gap:5,marginTop:2,flexWrap:"wrap"}}>
+                        <span className="tj-badge" style={{background:a.type==="prop"?C.blueSoft:"#1f2937", color:a.type==="prop"?C.blue:C.muted}}>{a.type==="prop"?"Prop firm":"Personal"}</span>
+                        {a.type === "prop" && aActivePhase && (
+                          <span
+                            className="tj-badge"
+                            style={{
+                              background: isBreached ? "rgba(248, 113, 113, 0.15)" : isPassed ? "rgba(16, 185, 129, 0.15)" : C.amberSoft,
+                              color: isBreached ? C.red : isPassed ? C.green : C.amber,
+                            }}
+                          >
+                            {aActivePhase.phaseType} {isBreached ? "· BREACHED" : isPassed ? "· PASSED" : ""}
+                          </span>
+                        )}
+                      </div>
                     </div>
+                    {a.id===activeAccountId && (
+                      <div style={{display:"flex",gap:4,marginLeft:4}}>
+                        <button onClick={(e)=>{e.stopPropagation();startEditAccount(a);}} className="tj-focus-visible" style={{background:"none",border:"none",color:C.muted,cursor:"pointer",padding:2}} title="Edit account"><IconPencil size={12}/></button>
+                        {accounts.length>1 && <button onClick={(e)=>{e.stopPropagation();deleteAccount(a.id);}} className="tj-focus-visible" style={{background:"none",border:"none",color:C.muted,cursor:"pointer",padding:2}} title="Delete account"><IconTrash size={12}/></button>}
+                      </div>
+                    )}
                   </div>
-                  {a.id===activeAccountId && (
-                    <div style={{display:"flex",gap:4,marginLeft:4}}>
-                      <button onClick={(e)=>{e.stopPropagation();startEditAccount(a);}} className="tj-focus-visible" style={{background:"none",border:"none",color:C.muted,cursor:"pointer",padding:2}} title="Edit account"><IconPencil size={12}/></button>
-                      {accounts.length>1 && <button onClick={(e)=>{e.stopPropagation();deleteAccount(a.id);}} className="tj-focus-visible" style={{background:"none",border:"none",color:C.muted,cursor:"pointer",padding:2}} title="Delete account"><IconTrash size={12}/></button>}
-                    </div>
-                  )}
-                </div>
-              ))}
+                );
+              })}
               <button className="tj-btn tj-btn-ghost tj-focus-visible" style={{flexShrink:0}} onClick={()=>{resetAccountForm();setAccountFormOpen(true);}}><IconPlus/> New account</button>
             </div>
 
@@ -526,9 +952,71 @@ export default function App() {
               </form>
             )}
 
-            <div style={{display:"flex",justifyContent:"flex-end",gap:8,marginBottom:20}}>
-              <button className="tj-btn tj-btn-ghost tj-focus-visible" onClick={exportCSV} disabled={!enriched.length} style={{opacity:enriched.length?1:0.4}}><IconDownload/> Export CSV</button>
-              <button className="tj-btn tj-btn-primary tj-focus-visible" onClick={()=>{setFormOpen(v=>!v); if(formOpen) resetForm();}}><IconPlus/> {editingId?"Editing…":"Add trade"}</button>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,marginBottom:20,flexWrap:"wrap"}}>
+              {activeAccount?.type === "prop" ? (
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <span style={{ fontSize: "12px", color: C.muted, fontWeight: 500 }}>View Mode:</span>
+                  <button
+                    onClick={() => { setTradeViewMode("active_phase"); setSelectedPhaseFilter(null); }}
+                    className="tj-focus-visible"
+                    style={{
+                      fontSize: "12px",
+                      padding: "4px 10px",
+                      borderRadius: "6px",
+                      border: "none",
+                      cursor: "pointer",
+                      fontWeight: 600,
+                      background: tradeViewMode === "active_phase" && !selectedPhaseFilter ? "#4f46e5" : "#1e1e24",
+                      color: tradeViewMode === "active_phase" && !selectedPhaseFilter ? "#fff" : "#9ca3af",
+                    }}
+                  >
+                    🎯 Active Phase: {activePhase?.phaseType || "Current"} ({activePhaseTrades.length})
+                  </button>
+                  <button
+                    onClick={() => { setTradeViewMode("all_trades"); setSelectedPhaseFilter(null); }}
+                    className="tj-focus-visible"
+                    style={{
+                      fontSize: "12px",
+                      padding: "4px 10px",
+                      borderRadius: "6px",
+                      border: "none",
+                      cursor: "pointer",
+                      fontWeight: 600,
+                      background: tradeViewMode === "all_trades" && !selectedPhaseFilter ? "#4f46e5" : "#1e1e24",
+                      color: tradeViewMode === "all_trades" && !selectedPhaseFilter ? "#fff" : "#9ca3af",
+                    }}
+                  >
+                    🌐 All Account Cycles ({accountTrades.length})
+                  </button>
+                  {selectedPhaseFilter && (
+                    <span
+                      style={{
+                        fontSize: "11.5px",
+                        padding: "3px 8px",
+                        borderRadius: "5px",
+                        background: "rgba(99, 102, 241, 0.2)",
+                        color: "#818cf8",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "4px",
+                      }}
+                    >
+                      Filtered to past phase
+                      <button
+                        onClick={() => setSelectedPhaseFilter(null)}
+                        style={{ background: "none", border: "none", color: "#fff", cursor: "pointer", padding: "0 2px" }}
+                      >
+                        ✕
+                      </button>
+                    </span>
+                  )}
+                </div>
+              ) : <div />}
+
+              <div style={{display:"flex",gap:8}}>
+                <button className="tj-btn tj-btn-ghost tj-focus-visible" onClick={exportCSV} disabled={!enriched.length} style={{opacity:enriched.length?1:0.4}}><IconDownload/> Export CSV</button>
+                <button className="tj-btn tj-btn-primary tj-focus-visible" onClick={()=>{setFormOpen(v=>!v); if(formOpen) resetForm();}}><IconPlus/> {editingId?"Editing…":"Add trade"}</button>
+              </div>
             </div>
 
             {error && <div style={{background:"rgba(248,113,113,0.1)",border:"1px solid rgba(248,113,113,0.2)",color:C.red,borderRadius:8,padding:"10px 14px",fontSize:13,marginBottom:16}}>{error}</div>}
@@ -537,7 +1025,14 @@ export default function App() {
             {formOpen && (
               <form onSubmit={handleSubmit} className="tj-card" style={{marginBottom:24}}>
                 <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
-                  <h2 className="tj-display" style={{fontSize:16,margin:0}}>{editingId?"Edit trade":"New trade"} <span style={{fontSize:12,color:C.muted,fontWeight:400}}>· {activeAccount?.name}</span></h2>
+                  <div>
+                    <h2 className="tj-display" style={{fontSize:16,margin:0}}>{editingId?"Edit trade":"New trade"} <span style={{fontSize:12,color:C.muted,fontWeight:400}}>· {activeAccount?.name}</span></h2>
+                    {activeAccount?.type === "prop" && activePhase && (
+                      <span style={{ fontSize: "11.5px", color: activePhase.status === "BREACHED" ? C.red : "#818cf8" }}>
+                        Logging for Phase: <b>{activePhase.phaseType}</b> ({activePhase.status})
+                      </span>
+                    )}
+                  </div>
                   <button type="button" onClick={resetForm} className="tj-focus-visible" style={{background:"none",border:"none",color:C.muted,cursor:"pointer"}}><IconX size={18}/></button>
                 </div>
                 <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit, minmax(120px, 1fr))",gap:12}}>
@@ -648,15 +1143,99 @@ export default function App() {
               </form>
             )}
 
+            {/* Account Breach Banner (Test C) */}
+            {activeAccount && activeAccount.type === "prop" && activePhase?.status === "BREACHED" && (
+              <PhaseBreachedBanner
+                onStartNewEvaluation={handleStartNewEvaluation}
+                breachReason={activePhase.breachReason}
+              />
+            )}
+
+            {/* Prop Firm Risk Dashboard */}
             {activeAccount && activeAccount.type==="prop" && propStats && (
               <div className="tj-card" style={{marginBottom:20, borderColor: (propStats.maxDlBreached || propStats.dailyBreaches.some(b=>b.date===new Date().toISOString().slice(0,10))) ? C.red : C.border}}>
-                <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",marginBottom:14,flexWrap:"wrap",gap:8}}>
-                  <h3 className="tj-display" style={{fontSize:15,margin:0,display:"flex",alignItems:"center",gap:6}}><IconGauge size={16} color={C.blue}/> Prop firm risk dashboard</h3>
-                  <span className="tj-mono" style={{fontSize:13,color:C.muted}}>Balance <b style={{color:C.text}}>{fmtMoney(propStats.currentBalance)}</b></span>
+                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14,flexWrap:"wrap",gap:10}}>
+                  <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
+                    <h3 className="tj-display" style={{fontSize:15,margin:0,display:"flex",alignItems:"center",gap:6}}>
+                      <IconGauge size={16} color={C.blue}/> Prop Firm Risk Dashboard
+                    </h3>
+                    {activePhase && (
+                      <span
+                        className="tj-badge"
+                        style={{
+                          background: activePhase.status === "BREACHED" ? "rgba(248, 113, 113, 0.15)" : activePhase.status === "PASSED" ? "rgba(16, 185, 129, 0.15)" : "rgba(99, 102, 241, 0.15)",
+                          color: activePhase.status === "BREACHED" ? C.red : activePhase.status === "PASSED" ? C.green : "#818cf8",
+                          fontWeight: 700,
+                        }}
+                      >
+                        Active Phase: {activePhase.phaseType} ({activePhase.status})
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Manual Phase Switcher (Test D & Test E) */}
+                  <div style={{display:"flex",alignItems:"center",gap:6,flexWrap:"wrap"}}>
+                    <span style={{fontSize:11.5,color:C.muted}}>Switch Phase:</span>
+                    <button
+                      onClick={() => handleSwitchPhase("Evaluation")}
+                      className="tj-focus-visible"
+                      style={{
+                        padding: "3px 8px",
+                        fontSize: "11px",
+                        borderRadius: "5px",
+                        border: "none",
+                        cursor: "pointer",
+                        fontWeight: 600,
+                        background: activePhase?.phaseType === "Evaluation" ? "#4f46e5" : "#1f2937",
+                        color: activePhase?.phaseType === "Evaluation" ? "#fff" : "#9ca3af",
+                      }}
+                    >
+                      Evaluation
+                    </button>
+                    <button
+                      onClick={() => handleSwitchPhase("Verification")}
+                      className="tj-focus-visible"
+                      style={{
+                        padding: "3px 8px",
+                        fontSize: "11px",
+                        borderRadius: "5px",
+                        border: "none",
+                        cursor: "pointer",
+                        fontWeight: 600,
+                        background: activePhase?.phaseType === "Verification" ? "#4f46e5" : "#1f2937",
+                        color: activePhase?.phaseType === "Verification" ? "#fff" : "#9ca3af",
+                      }}
+                    >
+                      Verification
+                    </button>
+                    <button
+                      onClick={() => handleSwitchPhase("Funded")}
+                      className="tj-focus-visible"
+                      style={{
+                        padding: "3px 8px",
+                        fontSize: "11px",
+                        borderRadius: "5px",
+                        border: "none",
+                        cursor: "pointer",
+                        fontWeight: 600,
+                        background: activePhase?.phaseType === "Funded" ? "#10b981" : "#1f2937",
+                        color: activePhase?.phaseType === "Funded" ? "#fff" : "#9ca3af",
+                      }}
+                    >
+                      Funded
+                    </button>
+                  </div>
                 </div>
+
+                <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",marginBottom:14,flexWrap:"wrap",gap:8}}>
+                  <span className="tj-mono" style={{fontSize:13,color:C.muted}}>Starting Balance: <b style={{color:C.text}}>{fmtMoney(propStats.startingBalance)}</b></span>
+                  <span className="tj-mono" style={{fontSize:13,color:C.muted}}>Current Balance: <b style={{color:C.text}}>{fmtMoney(propStats.currentBalance)}</b></span>
+                  <span className="tj-mono" style={{fontSize:13,color:C.muted}}>Trading Days: <b style={{color:C.text}}>{propStats.tradingDaysCount} days</b></span>
+                </div>
+
                 {propStats.maxDlBreached && (
                   <div style={{display:"flex",gap:8,alignItems:"center",background:"rgba(248,113,113,0.1)",border:"1px solid rgba(248,113,113,0.2)",color:C.red,borderRadius:8,padding:"8px 12px",fontSize:12.5,marginBottom:12}}>
-                    <IconShieldAlert size={15}/> Max drawdown limit breached — this account would be disqualified by most prop firms.
+                    <IconShieldAlert size={15}/> Max drawdown limit breached — account phase marked as breached. Click "Start New Evaluation" to begin a clean cycle.
                   </div>
                 )}
                 {propStats.dailyBreaches.some(b=>b.date===new Date().toISOString().slice(0,10)) && (
@@ -686,7 +1265,7 @@ export default function App() {
                   {propStats.profitTargetAmount!=null && (
                     <div>
                       <div style={{display:"flex",justifyContent:"space-between",fontSize:12,color:C.muted,marginBottom:6}}>
-                        <span>Profit target progress</span><span className="tj-mono">{fmtMoney(Math.max(0,propStats.profitProgressAmount))} / {fmtMoney(propStats.profitTargetAmount)}</span>
+                        <span>Profit target progress ({propStats.profitTargetPct}%)</span><span className="tj-mono">{fmtMoney(Math.max(0,propStats.profitProgressAmount))} / {fmtMoney(propStats.profitTargetAmount)}</span>
                       </div>
                       <div className="tj-gauge-track"><div className="tj-gauge-fill" style={{width:`${clampPct((propStats.profitProgressAmount/propStats.profitTargetAmount)*100)}%`, background: C.green}}/></div>
                       <div style={{fontSize:11,color:C.muted,marginTop:4}}>{clampPct((propStats.profitProgressAmount/propStats.profitTargetAmount)*100).toFixed(0)}% of target reached</div>
@@ -702,6 +1281,21 @@ export default function App() {
                   </div>
                 )}
               </div>
+            )}
+
+            {/* Preserved Phase History & Performance (Section) */}
+            {activeAccount && activeAccount.type === "prop" && activeAccount.phases && (
+              <PhaseHistory
+                phases={activeAccount.phases}
+                activePhaseId={activeAccount.currentPhaseId}
+                trades={accountTrades}
+                accountStartingBalance={activeAccount.startingBalance}
+                selectedPhaseFilter={selectedPhaseFilter}
+                onSelectPhaseFilter={(pId) => {
+                  setSelectedPhaseFilter(pId);
+                  if (pId) setTradeViewMode("active_phase");
+                }}
+              />
             )}
 
             {/* Interactive Trading Calendar Boxes (Green = Profit Day, Red = Loss Day) */}
@@ -877,6 +1471,16 @@ export default function App() {
           direction={activeModalTrade.direction}
           pnl={activeModalTrade.pnl}
           onClose={() => setActiveModalTrade(null)}
+        />
+      )}
+
+      {/* Phase Passed Progression Modal (Test A & Test B) */}
+      {passedNotification && (
+        <PhasePassedModal
+          isOpen={passedNotification.isOpen}
+          phaseName={passedNotification.phaseName}
+          nextPhaseName={passedNotification.nextPhaseName}
+          onClose={() => setPassedNotification(null)}
         />
       )}
 
