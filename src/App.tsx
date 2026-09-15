@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react";
-import { Trade, Account, PhaseRecord } from "./types";
+import { Trade, Account, PhaseRecord, ReflectionEntry } from "./types";
 import { TradeScreenshotModal } from "./components/TradeScreenshotModal";
 import { RoutineTracker } from "./components/RoutineTracker";
 import { TradeCalendar } from "./components/TradeCalendar";
@@ -7,11 +7,65 @@ import { DailyQuoteBanner } from "./components/DailyQuoteBanner";
 import { ConfirmDeleteModal } from "./components/ConfirmDeleteModal";
 import { PhaseHistory } from "./components/PhaseHistory";
 import { PhasePassedModal, PhaseBreachedBanner } from "./components/PhaseNotificationModals";
+import { TradersJournal } from "./components/TradersJournal";
+import { classifyReflection } from "./utils/reflectionClassifier";
 
 const STRATEGIES = ["Breakout","Pullback","Reversal","Momentum","Scalp","Swing","News","FVG","SMC","Volume","Liquidity","Other"];
 const SESSIONS = ["Asian","London","New York","London/NY Overlap","Other"];
 const TRADES_KEY = "tj_trades_v2";
 const ACCOUNTS_KEY = "tj_accounts_v1";
+const REFLECTIONS_KEY = "tj_reflections_v1";
+
+const SEED_REFLECTIONS: ReflectionEntry[] = [
+  {
+    id: "ref_seed_1",
+    createdAt: new Date(Date.now() - 36 * 3600 * 1000).toISOString(),
+    date: new Date(Date.now() - 36 * 3600 * 1000).toISOString().slice(0, 10),
+    time: "09:42",
+    text: "Entered before confirmation. Saw the liquidity sweep on 15m but rushed into the 1m candle without waiting for a market structure shift.",
+    category: "MISTAKE",
+    themeTag: "Entering Before Confirmation",
+    actionableReminder: "Before your next trade, wait for your confirmation trigger.",
+  },
+  {
+    id: "ref_seed_2",
+    createdAt: new Date(Date.now() - 28 * 3600 * 1000).toISOString(),
+    date: new Date(Date.now() - 28 * 3600 * 1000).toISOString().slice(0, 10),
+    time: "14:15",
+    text: "Jumped into the trade early out of fear of missing the push. Ended up getting stopped out right before the real expansion.",
+    category: "MISTAKE",
+    themeTag: "Entering Before Confirmation",
+    actionableReminder: "Before your next trade, wait for your confirmation trigger.",
+  },
+  {
+    id: "ref_seed_3",
+    createdAt: new Date(Date.now() - 20 * 3600 * 1000).toISOString(),
+    date: new Date(Date.now() - 20 * 3600 * 1000).toISOString().slice(0, 10),
+    time: "10:30",
+    text: "Waited patiently for the London session sweep and followed the plan. Clean 2.5R execution.",
+    category: "GOOD_TRADE",
+    themeTag: "Waited Patiently For Setup",
+  },
+  {
+    id: "ref_seed_4",
+    createdAt: new Date(Date.now() - 12 * 3600 * 1000).toISOString(),
+    date: new Date(Date.now() - 12 * 3600 * 1000).toISOString().slice(0, 10),
+    time: "15:20",
+    text: "Today I learned that Friday afternoon volume tends to chop without follow-through. Better to wrap up trading by 1 PM EST.",
+    category: "LESSON",
+    themeTag: "Market Observation",
+  },
+  {
+    id: "ref_seed_5",
+    createdAt: new Date(Date.now() - 4 * 3600 * 1000).toISOString(),
+    date: new Date(Date.now() - 4 * 3600 * 1000).toISOString().slice(0, 10),
+    time: "11:05",
+    text: "Grateful that I stayed disciplined and did not revenge trade after the morning break-even.",
+    category: "GRATITUDE",
+    themeTag: "Gratitude & Mindset",
+  },
+];
+
 
 const C = {
   border: "#1f2937", text: "#e5e7eb", muted: "#9ca3af", header: "#0d0d0f",
@@ -233,10 +287,13 @@ function DonutChart({ wins, losses }: { wins: number; losses: number }) {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<"journal" | "routines">("journal");
+  const [activeTab, setActiveTab] = useState<"journal" | "reflections" | "routines">("journal");
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
   const [trades, setTrades] = useState<Trade[]>([]);
+  const [reflections, setReflections] = useState<ReflectionEntry[]>([]);
+  const [preselectedTradeIdForReflection, setPreselectedTradeIdForReflection] = useState<string | null>(null);
+  const [syncNoteToReflection, setSyncNoteToReflection] = useState(true);
   const [loaded, setLoaded] = useState(false);
 
   const [formOpen, setFormOpen] = useState(false);
@@ -270,8 +327,14 @@ export default function App() {
   useEffect(() => {
     let loadedAccounts: Account[] = [];
     let loadedTrades: Trade[] = [];
+    let loadedReflections: ReflectionEntry[] = [];
     try { const raw = localStorage.getItem(ACCOUNTS_KEY); if (raw) loadedAccounts = JSON.parse(raw); } catch(e) {}
     try { const raw = localStorage.getItem(TRADES_KEY); if (raw) loadedTrades = JSON.parse(raw); } catch(e) {}
+    try { const raw = localStorage.getItem(REFLECTIONS_KEY); if (raw) loadedReflections = JSON.parse(raw); } catch(e) {}
+    if (loadedReflections.length === 0) {
+      loadedReflections = SEED_REFLECTIONS;
+    }
+    setReflections(loadedReflections);
     if (loadedAccounts.length === 0) {
       loadedAccounts = [{
         id: "acc_default",
@@ -340,6 +403,7 @@ export default function App() {
 
   useEffect(() => { if (!loaded) return; try { localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accounts)); } catch(e){ setError("Could not save accounts."); } }, [accounts, loaded]);
   useEffect(() => { if (!loaded) return; try { localStorage.setItem(TRADES_KEY, JSON.stringify(trades)); } catch(e){ setError("Could not save trades."); } }, [trades, loaded]);
+  useEffect(() => { if (!loaded) return; try { localStorage.setItem(REFLECTIONS_KEY, JSON.stringify(reflections)); } catch(e){ setError("Could not save reflections."); } }, [reflections, loaded]);
 
   const activeAccount = useMemo(() => accounts.find(a => a.id === activeAccountId) || null, [accounts, activeAccountId]);
 
@@ -394,6 +458,56 @@ export default function App() {
       imageUrl: form.imageUrl || "",
     };
     setTrades(prev => editingId ? prev.map(t => t.id===editingId ? payload : t) : [...prev, payload]);
+
+    // Auto-sync trade note as a classified reflection in Trader's Journal if requested
+    if (syncNoteToReflection && payload.notes) {
+      const pnl = computePnL(payload);
+      const r = computeR(payload, pnl);
+      const classification = classifyReflection(payload.notes);
+      const nowTime = new Date().toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+      
+      const tradeRef = {
+        tradeId: payload.id,
+        symbol: payload.symbol,
+        date: payload.date,
+        direction: payload.direction,
+        pnl,
+        r,
+      };
+
+      setReflections(prev => {
+        const existingIdx = prev.findIndex(ref => ref.tradeId === payload.id);
+        if (existingIdx >= 0) {
+          const next = [...prev];
+          next[existingIdx] = {
+            ...next[existingIdx],
+            text: payload.notes,
+            category: classification.category,
+            themeTag: classification.themeTag,
+            actionableReminder: classification.actionableReminder,
+            date: payload.date,
+            tradeReference: tradeRef,
+          };
+          return next;
+        } else {
+          const newRef: ReflectionEntry = {
+            id: "ref_" + uid(),
+            createdAt: new Date().toISOString(),
+            date: payload.date,
+            time: nowTime,
+            text: payload.notes,
+            category: classification.category,
+            themeTag: classification.themeTag,
+            actionableReminder: classification.actionableReminder,
+            accountId: payload.accountId,
+            tradeId: payload.id,
+            tradeReference: tradeRef,
+          };
+          return [newRef, ...prev];
+        }
+      });
+    }
+
     resetForm();
   };
 
@@ -676,6 +790,31 @@ export default function App() {
     }
   };
 
+  // Reflection CRUD and Trade Navigation Handlers
+  const handleSaveReflection = useCallback((entry: ReflectionEntry) => {
+    setReflections(prev => [entry, ...prev]);
+  }, []);
+
+  const handleUpdateReflection = useCallback((updated: ReflectionEntry) => {
+    setReflections(prev => prev.map(r => r.id === updated.id ? updated : r));
+  }, []);
+
+  const handleDeleteReflection = useCallback((id: string) => {
+    setReflections(prev => prev.filter(r => r.id !== id));
+  }, []);
+
+  const handleNavigateToTrade = useCallback((tradeId: string) => {
+    const targetTrade = trades.find(t => t.id === tradeId);
+    if (targetTrade) {
+      if (targetTrade.accountId !== activeAccountId) {
+        setActiveAccountId(targetTrade.accountId);
+      }
+      setActiveTab("journal");
+      setTradeViewMode("all_trades");
+      startEdit(targetTrade);
+    }
+  }, [trades, activeAccountId]);
+
   // Filter trades for the active account
   const accountTrades = useMemo(() => trades.filter(t => t.accountId === activeAccountId), [trades, activeAccountId]);
 
@@ -888,7 +1027,7 @@ export default function App() {
             </div>
 
             {/* Navigation Tabs */}
-            <div style={{ display: "flex", gap: "8px", background: "#111114", padding: "4px", borderRadius: "10px", border: "1px solid #1f2937" }}>
+            <div style={{ display: "flex", gap: "6px", background: "#111114", padding: "4px", borderRadius: "10px", border: "1px solid #1f2937", flexWrap: "wrap" }}>
               <button
                 className={`tj-focus-visible`}
                 onClick={() => setActiveTab("journal")}
@@ -907,7 +1046,45 @@ export default function App() {
                   transition: "all 0.15s ease",
                 }}
               >
-                <span>📊</span> Trading Journal
+                <span>📊</span> Trades Log & Analytics
+              </button>
+
+              <button
+                className={`tj-focus-visible`}
+                onClick={() => {
+                  setPreselectedTradeIdForReflection(null);
+                  setActiveTab("reflections");
+                }}
+                style={{
+                  padding: "8px 16px",
+                  borderRadius: "7px",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  border: "none",
+                  cursor: "pointer",
+                  background: activeTab === "reflections" ? "#4f46e5" : "transparent",
+                  color: activeTab === "reflections" ? "#fff" : "#9ca3af",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  transition: "all 0.15s ease",
+                }}
+              >
+                <span>📖</span> Trader’s Journal
+                {reflections.length > 0 && (
+                  <span
+                    style={{
+                      fontSize: "11px",
+                      padding: "1px 6px",
+                      borderRadius: "10px",
+                      background: activeTab === "reflections" ? "rgba(255,255,255,0.2)" : "#1f242d",
+                      color: activeTab === "reflections" ? "#fff" : "#9ca3af",
+                      fontWeight: 700,
+                    }}
+                  >
+                    {reflections.length}
+                  </span>
+                )}
               </button>
 
               <button
@@ -949,6 +1126,17 @@ export default function App() {
 
         {activeTab === "routines" ? (
           <RoutineTracker />
+        ) : activeTab === "reflections" ? (
+          <TradersJournal
+            reflections={reflections}
+            trades={trades}
+            activeAccount={activeAccount}
+            onSaveReflection={handleSaveReflection}
+            onUpdateReflection={handleUpdateReflection}
+            onDeleteReflection={handleDeleteReflection}
+            onNavigateToTrade={handleNavigateToTrade}
+            preselectedTradeId={preselectedTradeIdForReflection}
+          />
         ) : (
           <>
             {/* Accounts Bar */}
@@ -1209,8 +1397,19 @@ export default function App() {
                 </div>
 
                 <div style={{marginTop:12}}>
-                  <label className="tj-label">Notes</label>
-                  <textarea className="tj-input" rows={2} placeholder="Setup, mistakes, lessons…" value={form.notes} onChange={e=>setForm({...form,notes:e.target.value})} style={{resize:"vertical"}}/>
+                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:4}}>
+                    <label className="tj-label" style={{marginBottom:0}}>Notes & Reflection</label>
+                    <label style={{display:"inline-flex",alignItems:"center",gap:6,fontSize:12,color:"#9ca3af",cursor:"pointer"}}>
+                      <input
+                        type="checkbox"
+                        checked={syncNoteToReflection}
+                        onChange={e => setSyncNoteToReflection(e.target.checked)}
+                        style={{accentColor:"#4f46e5"}}
+                      />
+                      <span>Auto-classify in Trader’s Journal</span>
+                    </label>
+                  </div>
+                  <textarea className="tj-input" rows={2} placeholder="Setup, what went wrong, what I learned, gratitude…" value={form.notes} onChange={e=>setForm({...form,notes:e.target.value})} style={{resize:"vertical"}}/>
                 </div>
                 <div style={{marginTop:14,display:"flex",gap:8}}>
                   <button type="submit" className="tj-btn tj-btn-primary tj-focus-visible">{editingId?"Save changes":"Log trade"}</button>
@@ -1523,7 +1722,30 @@ export default function App() {
                         </td>
                         <td className="tj-mono" style={{padding:"10px 12px",fontWeight:600,color:(t.pnl||0)>=0?C.green:C.red}}>{fmtMoney(t.pnl || 0)}</td>
                         <td style={{padding:"10px 12px"}}>
-                          <div style={{display:"flex",gap:6}}>
+                          <div style={{display:"flex",gap:6,alignItems:"center"}}>
+                            <button
+                              onClick={() => {
+                                setPreselectedTradeIdForReflection(t.id);
+                                setActiveTab("reflections");
+                              }}
+                              className="tj-focus-visible"
+                              title="Write reflection for this trade in Trader's Journal"
+                              style={{
+                                background: "rgba(99, 102, 241, 0.12)",
+                                border: "1px solid rgba(99, 102, 241, 0.3)",
+                                borderRadius: "4px",
+                                color: "#a5b4fc",
+                                cursor: "pointer",
+                                fontSize: "11px",
+                                padding: "2px 6px",
+                                fontWeight: 600,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "3px",
+                              }}
+                            >
+                              <span>📖</span> Reflect
+                            </button>
                             <button onClick={()=>startEdit(t)} className="tj-focus-visible" title="Edit" style={{background:"none",border:"none",color:C.muted,cursor:"pointer"}}><IconPencil/></button>
                             <button onClick={()=>promptDeleteTrade(t)} className="tj-focus-visible" title="Cut / Delete Trade" style={{background:"none",border:"none",color:C.muted,cursor:"pointer"}}><IconTrash/></button>
                           </div>

@@ -73,3 +73,52 @@ export interface RoutineLog {
   completed: boolean;
   notes?: string;
 }
+
+export type ReflectionCategory = "MISTAKE" | "LESSON" | "GOOD_TRADE" | "GRATITUDE";
+
+export interface TradeReferenceInfo {
+  tradeId: string;
+  tradeNumber?: number;
+  symbol: string;
+  date: string;
+  direction?: "long" | "short";
+  pnl?: number;
+  r?: number | null;
+}
+
+export interface ReflectionEntry {
+  id: string;
+  createdAt: string; // ISO timestamp
+  date: string; // YYYY-MM-DD
+  time: string; // HH:mm
+  text: string; // original verbatim text
+  category: ReflectionCategory;
+  themeTag: string; // normalized semantic cluster or topic
+  actionableReminder?: string;
+  accountId?: string;
+  tradeId?: string;
+  tradeReference?: TradeReferenceInfo;
+}
+
+export interface RepeatedMistakeSummary {
+  theme: string;
+  count: number;
+  recentDate: string;
+  examples: string[];
+  reminder: string;
+}
+
+export interface KeyLessonSummary {
+  theme: string;
+  count: number;
+  recentDate: string;
+  representativeText: string;
+}
+
+export interface PositiveBehaviorSummary {
+  theme: string;
+  count: number;
+  recentDate: string;
+  examples: string[];
+}
+
