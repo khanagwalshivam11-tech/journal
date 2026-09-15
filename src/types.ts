@@ -98,6 +98,7 @@ export interface ReflectionEntry {
   accountId?: string;
   tradeId?: string;
   tradeReference?: TradeReferenceInfo;
+  isHistoricalBackfill?: boolean;
 }
 
 export interface RepeatedMistakeSummary {

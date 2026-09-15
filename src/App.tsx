@@ -9,12 +9,14 @@ import { PhaseHistory } from "./components/PhaseHistory";
 import { PhasePassedModal, PhaseBreachedBanner } from "./components/PhaseNotificationModals";
 import { TradersJournal } from "./components/TradersJournal";
 import { classifyReflection } from "./utils/reflectionClassifier";
+import { runHistoricalBackfill, BackfillResult } from "./utils/historicalBackfill";
 
 const STRATEGIES = ["Breakout","Pullback","Reversal","Momentum","Scalp","Swing","News","FVG","SMC","Volume","Liquidity","Other"];
 const SESSIONS = ["Asian","London","New York","London/NY Overlap","Other"];
 const TRADES_KEY = "tj_trades_v2";
 const ACCOUNTS_KEY = "tj_accounts_v1";
 const REFLECTIONS_KEY = "tj_reflections_v1";
+const PROCESSED_BACKFILL_KEY = "tj_processed_backfill_trades_v1";
 
 const SEED_REFLECTIONS: ReflectionEntry[] = [
   {
@@ -183,7 +185,7 @@ function computePropStats(account: Account | null, activePhase: PhaseRecord | nu
 }
 
 const emptyForm = { date: new Date().toISOString().slice(0,10), symbol:"", direction:"long" as const, entry:"", exit:"", qty:"", stop:"", takeProfit:"", fees:"", strategies:[] as string[], session:"", notes:"", imageUrl:"" };
-const emptyAccountForm = { name:"", type:"personal", startingBalance:"10000", ddlPct:"", maxDlPct:"", profitTargetPct:"", maxDlBasis:"initial", phase:"" };
+const emptyAccountForm = { name:"", type:"personal", startingBalance:"10000", ddlPct:"", maxDlPct:"", profitTargetPct:"", maxDlBasis:"initial", phase:"", phaseMode:"rename" as "rename" | "advance" };
 
 function pctColor(pct: number){ if(pct>=90) return C.red; if(pct>=70) return C.amber; return C.blue; }
 
@@ -292,6 +294,7 @@ export default function App() {
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
   const [trades, setTrades] = useState<Trade[]>([]);
   const [reflections, setReflections] = useState<ReflectionEntry[]>([]);
+  const [processedBackfillIds, setProcessedBackfillIds] = useState<string[]>([]);
   const [preselectedTradeIdForReflection, setPreselectedTradeIdForReflection] = useState<string | null>(null);
   const [syncNoteToReflection, setSyncNoteToReflection] = useState(true);
   const [loaded, setLoaded] = useState(false);
@@ -323,14 +326,18 @@ export default function App() {
     nextPhaseName: string;
   } | null>(null);
 
-  // Load from localStorage with migration
+  // Load from localStorage with migration & historical backfill
   useEffect(() => {
     let loadedAccounts: Account[] = [];
     let loadedTrades: Trade[] = [];
     let loadedReflections: ReflectionEntry[] = [];
+    let loadedProcessedBackfillIds: string[] = [];
+
     try { const raw = localStorage.getItem(ACCOUNTS_KEY); if (raw) loadedAccounts = JSON.parse(raw); } catch(e) {}
     try { const raw = localStorage.getItem(TRADES_KEY); if (raw) loadedTrades = JSON.parse(raw); } catch(e) {}
     try { const raw = localStorage.getItem(REFLECTIONS_KEY); if (raw) loadedReflections = JSON.parse(raw); } catch(e) {}
+    try { const raw = localStorage.getItem(PROCESSED_BACKFILL_KEY); if (raw) loadedProcessedBackfillIds = JSON.parse(raw); } catch(e) {}
+
     if (loadedReflections.length === 0) {
       loadedReflections = SEED_REFLECTIONS;
     }
@@ -395,6 +402,33 @@ export default function App() {
       };
     });
 
+    // ------------------------------------------------------------------
+    // Historical Journal Backfill:
+    // Process all existing historical saved trades, extracting notes into
+    // classified reflections while keeping original trades & text untouched.
+    // ------------------------------------------------------------------
+    const backfill = runHistoricalBackfill(
+      migratedTrades as Trade[],
+      loadedReflections,
+      loadedProcessedBackfillIds,
+      computePnL,
+      computeR
+    );
+
+    let finalReflections = loadedReflections;
+    if (backfill.newReflections.length > 0) {
+      finalReflections = [...backfill.newReflections, ...loadedReflections];
+      try {
+        localStorage.setItem(REFLECTIONS_KEY, JSON.stringify(finalReflections));
+      } catch (e) {}
+    }
+
+    try {
+      localStorage.setItem(PROCESSED_BACKFILL_KEY, JSON.stringify(backfill.updatedProcessedIds));
+    } catch (e) {}
+
+    setProcessedBackfillIds(backfill.updatedProcessedIds);
+    setReflections(finalReflections);
     setAccounts(migratedAccounts);
     setActiveAccountId(migratedAccounts[0].id);
     setTrades(migratedTrades as Trade[]);
@@ -404,6 +438,30 @@ export default function App() {
   useEffect(() => { if (!loaded) return; try { localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accounts)); } catch(e){ setError("Could not save accounts."); } }, [accounts, loaded]);
   useEffect(() => { if (!loaded) return; try { localStorage.setItem(TRADES_KEY, JSON.stringify(trades)); } catch(e){ setError("Could not save trades."); } }, [trades, loaded]);
   useEffect(() => { if (!loaded) return; try { localStorage.setItem(REFLECTIONS_KEY, JSON.stringify(reflections)); } catch(e){ setError("Could not save reflections."); } }, [reflections, loaded]);
+  useEffect(() => { if (!loaded) return; try { localStorage.setItem(PROCESSED_BACKFILL_KEY, JSON.stringify(processedBackfillIds)); } catch(e){} }, [processedBackfillIds, loaded]);
+
+  const handleTriggerManualBackfill = useCallback(() => {
+    const result = runHistoricalBackfill(
+      trades,
+      reflections,
+      processedBackfillIds,
+      computePnL,
+      computeR
+    );
+    if (result.newReflections.length > 0) {
+      const merged = [...result.newReflections, ...reflections];
+      setReflections(merged);
+      setProcessedBackfillIds(result.updatedProcessedIds);
+      try {
+        localStorage.setItem(REFLECTIONS_KEY, JSON.stringify(merged));
+        localStorage.setItem(PROCESSED_BACKFILL_KEY, JSON.stringify(result.updatedProcessedIds));
+      } catch (e) {}
+    }
+    return {
+      backfilledCount: result.reflectionsExtractedCount,
+      scannedCount: result.totalTradesScanned,
+    };
+  }, [trades, reflections, processedBackfillIds]);
 
   const activeAccount = useMemo(() => accounts.find(a => a.id === activeAccountId) || null, [accounts, activeAccountId]);
 
@@ -458,6 +516,7 @@ export default function App() {
       imageUrl: form.imageUrl || "",
     };
     setTrades(prev => editingId ? prev.map(t => t.id===editingId ? payload : t) : [...prev, payload]);
+    setProcessedBackfillIds(prev => Array.from(new Set([...prev, payload.id])));
 
     // Auto-sync trade note as a classified reflection in Trader's Journal if requested
     if (syncNoteToReflection && payload.notes) {
@@ -520,9 +579,12 @@ export default function App() {
 
   const resetAccountForm = () => { setAccountForm(emptyAccountForm); setEditingAccountId(null); setAccountFormOpen(false); };
   const startEditAccount = (a: Account) => {
+    const currentPhaseRecord = (a.phases || []).find(p => p.id === a.currentPhaseId) || (a.phases && a.phases.length ? a.phases[a.phases.length - 1] : null);
     setAccountForm({ name:a.name, type:a.type, startingBalance:String(a.startingBalance),
       ddlPct: a.ddlPct==null?"":String(a.ddlPct), maxDlPct: a.maxDlPct==null?"":String(a.maxDlPct),
-      profitTargetPct: a.profitTargetPct==null?"":String(a.profitTargetPct), maxDlBasis: a.maxDlBasis||"initial", phase: a.phase||"" });
+      profitTargetPct: a.profitTargetPct==null?"":String(a.profitTargetPct), maxDlBasis: a.maxDlBasis||"initial",
+      phase: a.phase || currentPhaseRecord?.phaseType || "Evaluation",
+      phaseMode: "rename" as "rename" | "advance" });
     setEditingAccountId(a.id); setAccountFormOpen(true);
   };
 
@@ -544,35 +606,54 @@ export default function App() {
       let updatedPhases = [...(existingAcc.phases || [])];
       let nextPhaseId = existingAcc.currentPhaseId;
 
-      // Handle phase changes (Test D & Test E)
+      // Handle phase changes (Rename typo / advance cycle)
       if (accountForm.type === "prop" && chosenPhase && chosenPhase !== existingAcc.phase) {
-        // If switching from Evaluation to Verification or vice versa manually
-        const currentP = updatedPhases.find(p => p.id === existingAcc.currentPhaseId);
-        if (currentP && currentP.status === "ACTIVE") {
-          currentP.status = "PASSED";
-          currentP.endDate = new Date().toISOString().slice(0, 10);
-        }
+        if (accountForm.phaseMode === "rename") {
+          // Rename active phase directly (e.g., correct "Verification" to "Evaluation")
+          updatedPhases = updatedPhases.map(p => {
+            if (p.id === existingAcc.currentPhaseId) {
+              return {
+                ...p,
+                phaseType: chosenPhase,
+                startingBalance,
+                profitTargetPct: chosenPhase === "Verification" ? (profitTargetPct ?? 5) : (chosenPhase === "Evaluation" ? (profitTargetPct ?? 8) : profitTargetPct),
+                ddlPct,
+                maxDlPct,
+                maxDlBasis: accountForm.maxDlBasis,
+              };
+            }
+            return p;
+          });
+        } else {
+          // Advance to next phase cycle
+          const currentP = updatedPhases.find(p => p.id === existingAcc.currentPhaseId);
+          if (currentP && currentP.status === "ACTIVE") {
+            currentP.status = "PASSED";
+            currentP.endDate = new Date().toISOString().slice(0, 10);
+          }
 
-        const newPhaseRecord: PhaseRecord = {
-          id: uid(),
-          accountId: existingAcc.id,
-          phaseType: chosenPhase,
-          status: "ACTIVE",
-          startingBalance,
-          profitTargetPct: chosenPhase === "Verification" ? (profitTargetPct ?? 5) : (chosenPhase === "Evaluation" ? (profitTargetPct ?? 8) : profitTargetPct),
-          ddlPct,
-          maxDlPct,
-          maxDlBasis: accountForm.maxDlBasis,
-          startDate: new Date().toISOString().slice(0, 10),
-        };
-        updatedPhases.push(newPhaseRecord);
-        nextPhaseId = newPhaseRecord.id;
+          const newPhaseRecord: PhaseRecord = {
+            id: uid(),
+            accountId: existingAcc.id,
+            phaseType: chosenPhase,
+            status: "ACTIVE",
+            startingBalance,
+            profitTargetPct: chosenPhase === "Verification" ? (profitTargetPct ?? 5) : (chosenPhase === "Evaluation" ? (profitTargetPct ?? 8) : profitTargetPct),
+            ddlPct,
+            maxDlPct,
+            maxDlBasis: accountForm.maxDlBasis,
+            startDate: new Date().toISOString().slice(0, 10),
+          };
+          updatedPhases.push(newPhaseRecord);
+          nextPhaseId = newPhaseRecord.id;
+        }
       } else if (existingAcc.currentPhaseId) {
         // Just update params on current active phase
         updatedPhases = updatedPhases.map(p => {
           if (p.id === existingAcc.currentPhaseId) {
             return {
               ...p,
+              phaseType: chosenPhase || p.phaseType,
               startingBalance,
               profitTargetPct,
               ddlPct,
@@ -1136,6 +1217,7 @@ export default function App() {
             onDeleteReflection={handleDeleteReflection}
             onNavigateToTrade={handleNavigateToTrade}
             preselectedTradeId={preselectedTradeIdForReflection}
+            onRunBackfill={handleTriggerManualBackfill}
           />
         ) : (
           <>
@@ -1177,44 +1259,172 @@ export default function App() {
               <button className="tj-btn tj-btn-ghost tj-focus-visible" style={{flexShrink:0}} onClick={()=>{resetAccountForm();setAccountFormOpen(true);}}><IconPlus/> New account</button>
             </div>
 
-            {accountFormOpen && (
-              <form onSubmit={handleAccountSubmit} className="tj-card" style={{marginBottom:20}}>
-                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
-                  <h2 className="tj-display" style={{fontSize:16,margin:0}}>{editingAccountId?"Edit account":"New account"}</h2>
-                  <button type="button" onClick={resetAccountForm} className="tj-focus-visible" style={{background:"none",border:"none",color:C.muted,cursor:"pointer"}}><IconX size={18}/></button>
-                </div>
-                <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit, minmax(140px, 1fr))",gap:12}}>
-                  <div><label className="tj-label">Account name</label><input className="tj-input" placeholder="FTMO 100k Challenge" value={accountForm.name} onChange={e=>setAccountForm({...accountForm,name:e.target.value})} required/></div>
-                  <div><label className="tj-label">Type</label>
-                    <select className="tj-input" value={accountForm.type} onChange={e=>setAccountForm({...accountForm,type:e.target.value})}>
-                      <option value="personal">Personal</option><option value="prop">Prop firm</option>
-                    </select>
+            {accountFormOpen && (() => {
+              const editingAccount = editingAccountId ? accounts.find(a => a.id === editingAccountId) : null;
+              return (
+                <form onSubmit={handleAccountSubmit} className="tj-card" style={{marginBottom:20}}>
+                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
+                    <h2 className="tj-display" style={{fontSize:16,margin:0}}>{editingAccountId?"Edit account":"New account"}</h2>
+                    <button type="button" onClick={resetAccountForm} className="tj-focus-visible" style={{background:"none",border:"none",color:C.muted,cursor:"pointer"}}><IconX size={18}/></button>
                   </div>
-                  <div><label className="tj-label">Starting balance</label><input className="tj-input" type="number" step="any" placeholder="10000" value={accountForm.startingBalance} onChange={e=>setAccountForm({...accountForm,startingBalance:e.target.value})} required/></div>
-                  {accountForm.type==="prop" && (
-                    <>
-                      <div><label className="tj-label">Phase</label>
-                        <select className="tj-input" value={accountForm.phase} onChange={e=>setAccountForm({...accountForm,phase:e.target.value})}>
-                          <option value="">—</option><option value="Evaluation">Evaluation</option><option value="Verification">Verification</option><option value="Funded">Funded</option>
-                        </select>
+                  <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit, minmax(140px, 1fr))",gap:12}}>
+                    <div><label className="tj-label">Account name</label><input className="tj-input" placeholder="FTMO 100k Challenge" value={accountForm.name} onChange={e=>setAccountForm({...accountForm,name:e.target.value})} required/></div>
+                    <div><label className="tj-label">Type</label>
+                      <select className="tj-input" value={accountForm.type} onChange={e=>setAccountForm({...accountForm,type:e.target.value})}>
+                        <option value="personal">Personal</option><option value="prop">Prop firm</option>
+                      </select>
+                    </div>
+                    <div><label className="tj-label">Starting balance</label><input className="tj-input" type="number" step="any" placeholder="10000" value={accountForm.startingBalance} onChange={e=>setAccountForm({...accountForm,startingBalance:e.target.value})} required/></div>
+                    {accountForm.type==="prop" && (
+                      <>
+                        <div>
+                          <label className="tj-label">Active Phase</label>
+                          <select className="tj-input" value={accountForm.phase} onChange={e=>setAccountForm({...accountForm,phase:e.target.value})}>
+                            <option value="Evaluation">Evaluation (Phase 1)</option>
+                            <option value="Verification">Verification (Phase 2)</option>
+                            <option value="Funded">Funded Account</option>
+                          </select>
+                          {editingAccountId && (
+                            <div style={{marginTop: 6, display: "flex", flexWrap: "wrap", gap: 10, fontSize: "11px", color: C.muted}}>
+                              <label style={{display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer"}}>
+                                <input
+                                  type="radio"
+                                  name="phaseMode"
+                                  checked={accountForm.phaseMode === "rename"}
+                                  onChange={() => setAccountForm({ ...accountForm, phaseMode: "rename" })}
+                                />
+                                <span>Rename active phase (fix mistake/typo)</span>
+                              </label>
+                              <label style={{display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer"}}>
+                                <input
+                                  type="radio"
+                                  name="phaseMode"
+                                  checked={accountForm.phaseMode === "advance"}
+                                  onChange={() => setAccountForm({ ...accountForm, phaseMode: "advance" })}
+                                />
+                                <span>Advance to next phase</span>
+                              </label>
+                            </div>
+                          )}
+                        </div>
+                        <div><label className="tj-label">Daily drawdown limit % (DDL)</label><input className="tj-input" type="number" step="any" placeholder="e.g. 5" value={accountForm.ddlPct} onChange={e=>setAccountForm({...accountForm,ddlPct:e.target.value})}/></div>
+                        <div><label className="tj-label">Max drawdown limit % (Max DL)</label><input className="tj-input" type="number" step="any" placeholder="e.g. 10" value={accountForm.maxDlPct} onChange={e=>setAccountForm({...accountForm,maxDlPct:e.target.value})}/></div>
+                        <div><label className="tj-label">Max DL basis</label>
+                          <select className="tj-input" value={accountForm.maxDlBasis} onChange={e=>setAccountForm({...accountForm,maxDlBasis:e.target.value})}>
+                            <option value="initial">Static (from initial balance)</option><option value="trailing">Trailing (from peak balance)</option>
+                          </select>
+                        </div>
+                        <div><label className="tj-label">Profit target %</label><input className="tj-input" type="number" step="any" placeholder="e.g. 8" value={accountForm.profitTargetPct} onChange={e=>setAccountForm({...accountForm,profitTargetPct:e.target.value})}/></div>
+                      </>
+                    )}
+                  </div>
+
+                  {/* Logged Phases Management inside Edit Account */}
+                  {editingAccountId && editingAccount && editingAccount.type === "prop" && editingAccount.phases && editingAccount.phases.length > 0 && (
+                    <div style={{ marginTop: 18, borderTop: `1px solid ${C.border}`, paddingTop: 14 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, flexWrap: "wrap", gap: 6 }}>
+                        <div>
+                          <div style={{ fontSize: "13px", fontWeight: 700, color: "#fff", display: "flex", alignItems: "center", gap: 6 }}>
+                            <span>📑 Logged Phases ({editingAccount.phases.length})</span>
+                          </div>
+                          <div style={{ fontSize: "11.5px", color: C.muted }}>
+                            Rename any phase (e.g. Verification to Evaluation) or delete accidental phases logged by mistake.
+                          </div>
+                        </div>
                       </div>
-                      <div><label className="tj-label">Daily drawdown limit % (DDL)</label><input className="tj-input" type="number" step="any" placeholder="e.g. 5" value={accountForm.ddlPct} onChange={e=>setAccountForm({...accountForm,ddlPct:e.target.value})}/></div>
-                      <div><label className="tj-label">Max drawdown limit % (Max DL)</label><input className="tj-input" type="number" step="any" placeholder="e.g. 10" value={accountForm.maxDlPct} onChange={e=>setAccountForm({...accountForm,maxDlPct:e.target.value})}/></div>
-                      <div><label className="tj-label">Max DL basis</label>
-                        <select className="tj-input" value={accountForm.maxDlBasis} onChange={e=>setAccountForm({...accountForm,maxDlBasis:e.target.value})}>
-                          <option value="initial">Static (from initial balance)</option><option value="trailing">Trailing (from peak balance)</option>
-                        </select>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        {editingAccount.phases.map((p, pIdx) => {
+                          const pTradeCount = trades.filter(t => t.accountId === editingAccount.id && t.phaseId === p.id).length;
+                          const isCurrent = p.id === editingAccount.currentPhaseId;
+                          return (
+                            <div
+                              key={p.id}
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                padding: "8px 12px",
+                                background: isCurrent ? "#16161f" : "#0e0e12",
+                                border: `1px solid ${isCurrent ? "#3b4252" : "#1f2430"}`,
+                                borderRadius: 6,
+                                flexWrap: "wrap",
+                                gap: 8,
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                <span style={{ fontSize: 12, fontWeight: 700, color: "#fff" }}>
+                                  Phase {pIdx + 1}: {p.phaseType}
+                                </span>
+                                {isCurrent && (
+                                  <span style={{ fontSize: 10, fontWeight: 700, color: "#818cf8", background: "rgba(99,102,241,0.15)", padding: "1px 5px", borderRadius: 4 }}>
+                                    ACTIVE
+                                  </span>
+                                )}
+                                <span style={{ fontSize: 11, color: C.muted }}>
+                                  ({p.status} · {pTradeCount} trades)
+                                </span>
+                              </div>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                {/* Quick Inline Rename */}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const newName = window.prompt(`Rename phase "${p.phaseType}" to:`, p.phaseType);
+                                    if (newName && newName.trim() && newName.trim() !== p.phaseType) {
+                                      handleUpdatePhase({ ...p, phaseType: newName.trim() });
+                                    }
+                                  }}
+                                  className="tj-focus-visible"
+                                  style={{
+                                    fontSize: "11px",
+                                    padding: "3px 8px",
+                                    borderRadius: 4,
+                                    background: "#1e1e24",
+                                    border: "1px solid #323846",
+                                    color: "#d1d5db",
+                                    cursor: "pointer",
+                                  }}
+                                  title="Rename this phase (e.g. correct Verification to Evaluation)"
+                                >
+                                  ✏️ Rename
+                                </button>
+                                {/* Delete Phase Button */}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (window.confirm(`Delete accidental phase "${p.phaseType}" (Phase ${pIdx + 1})? Any trades in this phase will be safely reassigned to the active phase.`)) {
+                                      handleDeletePhase(p.id, true);
+                                    }
+                                  }}
+                                  className="tj-focus-visible"
+                                  style={{
+                                    fontSize: "11px",
+                                    padding: "3px 8px",
+                                    borderRadius: 4,
+                                    background: "rgba(248, 113, 113, 0.12)",
+                                    border: "1px solid rgba(248, 113, 113, 0.3)",
+                                    color: "#f87171",
+                                    cursor: "pointer",
+                                  }}
+                                  title="Delete this phase logged by mistake"
+                                >
+                                  🗑️ Delete Phase
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
-                      <div><label className="tj-label">Profit target %</label><input className="tj-input" type="number" step="any" placeholder="e.g. 8" value={accountForm.profitTargetPct} onChange={e=>setAccountForm({...accountForm,profitTargetPct:e.target.value})}/></div>
-                    </>
+                    </div>
                   )}
-                </div>
-                <div style={{marginTop:14,display:"flex",gap:8}}>
-                  <button type="submit" className="tj-btn tj-btn-primary tj-focus-visible">{editingAccountId?"Save account":"Create account"}</button>
-                  <button type="button" onClick={resetAccountForm} className="tj-btn tj-btn-ghost tj-focus-visible">Cancel</button>
-                </div>
-              </form>
-            )}
+
+                  <div style={{marginTop:16,display:"flex",gap:8}}>
+                    <button type="submit" className="tj-btn tj-btn-primary tj-focus-visible">{editingAccountId?"Save account":"Create account"}</button>
+                    <button type="button" onClick={resetAccountForm} className="tj-btn tj-btn-ghost tj-focus-visible">Cancel</button>
+                  </div>
+                </form>
+              );
+            })()}
 
             <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,marginBottom:20,flexWrap:"wrap"}}>
               {activeAccount?.type === "prop" ? (

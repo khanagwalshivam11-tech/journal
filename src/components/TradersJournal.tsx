@@ -21,6 +21,7 @@ interface TradersJournalProps {
   onDeleteReflection: (id: string) => void;
   onNavigateToTrade?: (tradeId: string) => void;
   preselectedTradeId?: string | null;
+  onRunBackfill?: () => { backfilledCount: number; scannedCount: number };
 }
 
 const CATEGORY_META: Record<
@@ -86,11 +87,15 @@ export function TradersJournal({
   onDeleteReflection,
   onNavigateToTrade,
   preselectedTradeId,
+  onRunBackfill,
 }: TradersJournalProps) {
   // View states
   const [timeframeFilter, setTimeframeFilter] = useState<"all" | "7d">("all");
   const [categoryFilter, setCategoryFilter] = useState<"ALL" | ReflectionCategory>("ALL");
+  const [sourceFilter, setSourceFilter] = useState<"ALL" | "HISTORICAL" | "FUTURE">("ALL");
   const [searchQuery, setSearchQuery] = useState("");
+  const [backfillStatusMessage, setBackfillStatusMessage] = useState<string | null>(null);
+  const [isScanningBackfill, setIsScanningBackfill] = useState(false);
 
   // Composer states
   const [newText, setNewText] = useState("");
@@ -100,6 +105,10 @@ export function TradersJournal({
   // Edit states
   const [editingEntry, setEditingEntry] = useState<ReflectionEntry | null>(null);
   const [entryToDelete, setEntryToDelete] = useState<ReflectionEntry | null>(null);
+
+  // Historical vs Future reflections counts
+  const historicalCount = useMemo(() => reflections.filter((r) => r.isHistoricalBackfill).length, [reflections]);
+  const futureCount = useMemo(() => reflections.filter((r) => !r.isHistoricalBackfill).length, [reflections]);
 
   // Filter reflections by timeframe (7 days vs All time)
   const now = new Date();
@@ -214,6 +223,12 @@ export function TradersJournal({
         if (categoryFilter !== "ALL" && r.category !== categoryFilter) {
           return false;
         }
+        if (sourceFilter === "HISTORICAL" && !r.isHistoricalBackfill) {
+          return false;
+        }
+        if (sourceFilter === "FUTURE" && r.isHistoricalBackfill) {
+          return false;
+        }
         if (searchQuery.trim()) {
           const q = searchQuery.toLowerCase();
           const matchText = r.text.toLowerCase().includes(q);
@@ -224,7 +239,7 @@ export function TradersJournal({
         return true;
       })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }, [activeTimeframeReflections, categoryFilter, searchQuery]);
+  }, [activeTimeframeReflections, categoryFilter, sourceFilter, searchQuery]);
 
   return (
     <div style={{ maxWidth: "1140px", margin: "0 auto" }}>
@@ -264,7 +279,8 @@ export function TradersJournal({
                 fontSize: "11px",
               }}
             >
-              {reflections.length} {reflections.length === 1 ? "Entry" : "Entries"} Logged
+              {reflections.length} {reflections.length === 1 ? "Entry" : "Entries"}
+              {historicalCount > 0 && ` (${historicalCount} historical · ${futureCount} written)`}
             </span>
           </div>
           <p
@@ -280,54 +296,118 @@ export function TradersJournal({
           </p>
         </div>
 
-        {/* Timeframe Scope Toggle: Last 7 Days vs All Time */}
-        <div
-          style={{
-            display: "inline-flex",
-            background: "#111115",
-            border: "1px solid #1f2937",
-            borderRadius: "8px",
-            padding: "3px",
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => setTimeframeFilter("all")}
-            className="tj-focus-visible"
+        {/* Action Controls: Sync Historical Trades & Timeframe Scope Toggle */}
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+          {onRunBackfill && (
+            <button
+              type="button"
+              onClick={() => {
+                setIsScanningBackfill(true);
+                setTimeout(() => {
+                  const res = onRunBackfill();
+                  setIsScanningBackfill(false);
+                  if (res.backfilledCount > 0) {
+                    setBackfillStatusMessage(`✨ Backfilled ${res.backfilledCount} new reflections from ${res.scannedCount} historical trades!`);
+                  } else {
+                    setBackfillStatusMessage(`Scanned ${res.scannedCount} historical trades — all trade notes are up to date.`);
+                  }
+                  setTimeout(() => setBackfillStatusMessage(null), 5000);
+                }, 300);
+              }}
+              className="tj-focus-visible"
+              style={{
+                padding: "6px 12px",
+                borderRadius: "8px",
+                border: "1px solid #374151",
+                background: "#16161d",
+                color: "#d1d5db",
+                fontSize: "12px",
+                fontWeight: 600,
+                cursor: "pointer",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+              }}
+              title="Scan all historical trades and automatically extract any trade notes or reflections"
+            >
+              <span>🔄</span> {isScanningBackfill ? "Scanning Trades..." : "Sync Historical Trades"}
+            </button>
+          )}
+
+          <div
             style={{
-              padding: "6px 14px",
-              borderRadius: "6px",
-              border: "none",
-              fontSize: "12px",
-              fontWeight: 600,
-              cursor: "pointer",
-              background: timeframeFilter === "all" ? "#4f46e5" : "transparent",
-              color: timeframeFilter === "all" ? "#fff" : "#9ca3af",
-              transition: "all 0.12s ease",
+              display: "inline-flex",
+              background: "#111115",
+              border: "1px solid #1f2937",
+              borderRadius: "8px",
+              padding: "3px",
             }}
           >
-            All-Time History
-          </button>
-          <button
-            type="button"
-            onClick={() => setTimeframeFilter("7d")}
-            className="tj-focus-visible"
-            style={{
-              padding: "6px 14px",
-              borderRadius: "6px",
-              border: "none",
-              fontSize: "12px",
-              fontWeight: 600,
-              cursor: "pointer",
-              background: timeframeFilter === "7d" ? "#4f46e5" : "transparent",
-              color: timeframeFilter === "7d" ? "#fff" : "#9ca3af",
-              transition: "all 0.12s ease",
-            }}
-          >
-            Last 7 Days
-          </button>
+            <button
+              type="button"
+              onClick={() => setTimeframeFilter("all")}
+              className="tj-focus-visible"
+              style={{
+                padding: "6px 14px",
+                borderRadius: "6px",
+                border: "none",
+                fontSize: "12px",
+                fontWeight: 600,
+                cursor: "pointer",
+                background: timeframeFilter === "all" ? "#4f46e5" : "transparent",
+                color: timeframeFilter === "all" ? "#fff" : "#9ca3af",
+                transition: "all 0.12s ease",
+              }}
+            >
+              All-Time History
+            </button>
+            <button
+              type="button"
+              onClick={() => setTimeframeFilter("7d")}
+              className="tj-focus-visible"
+              style={{
+                padding: "6px 14px",
+                borderRadius: "6px",
+                border: "none",
+                fontSize: "12px",
+                fontWeight: 600,
+                cursor: "pointer",
+                background: timeframeFilter === "7d" ? "#4f46e5" : "transparent",
+                color: timeframeFilter === "7d" ? "#fff" : "#9ca3af",
+                transition: "all 0.12s ease",
+              }}
+            >
+              Last 7 Days
+            </button>
+          </div>
         </div>
       </div>
+
+      {/* Backfill notification banner */}
+      {backfillStatusMessage && (
+        <div
+          style={{
+            padding: "10px 16px",
+            marginBottom: "16px",
+            borderRadius: "8px",
+            background: "rgba(99, 102, 241, 0.14)",
+            border: "1px solid rgba(99, 102, 241, 0.35)",
+            color: "#c7d2fe",
+            fontSize: "12.5px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+          }}
+        >
+          <span>{backfillStatusMessage}</span>
+          <button
+            onClick={() => setBackfillStatusMessage(null)}
+            style={{ background: "none", border: "none", color: "#9ca3af", cursor: "pointer", fontSize: "14px" }}
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* ------------------------------------------------------------- */}
       {/* 2. REMEMBER THIS - Continuous Reminder System */}
@@ -1048,7 +1128,7 @@ export function TradersJournal({
             display: "flex",
             gap: "8px",
             flexWrap: "wrap",
-            marginBottom: "20px",
+            marginBottom: "12px",
           }}
         >
           {(
@@ -1116,6 +1196,76 @@ export function TradersJournal({
           })}
         </div>
 
+        {/* Source Filter Tabs: All vs Historical Backfill vs Direct Reflections */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "8px",
+            flexWrap: "wrap",
+            marginBottom: "20px",
+            padding: "6px 12px",
+            background: "#101015",
+            borderRadius: "7px",
+            border: "1px solid #1f2430",
+          }}
+        >
+          <span style={{ fontSize: "11.5px", color: "#6b7280", fontWeight: 600, marginRight: "4px" }}>Source Filter:</span>
+          {(
+            [
+              { id: "ALL", label: "All Entries", count: activeTimeframeReflections.length },
+              {
+                id: "HISTORICAL",
+                label: "🏛️ Historical Log",
+                count: activeTimeframeReflections.filter((r) => r.isHistoricalBackfill).length,
+              },
+              {
+                id: "FUTURE",
+                label: "✍️ Direct Reflections",
+                count: activeTimeframeReflections.filter((r) => !r.isHistoricalBackfill).length,
+              },
+            ] as const
+          ).map((sTab) => {
+            const isActive = sourceFilter === sTab.id;
+            return (
+              <button
+                key={sTab.id}
+                type="button"
+                onClick={() => setSourceFilter(sTab.id)}
+                className="tj-focus-visible"
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: "5px",
+                  fontSize: "11.5px",
+                  fontWeight: 600,
+                  border: isActive ? "1px solid #4f46e5" : "1px solid transparent",
+                  background: isActive ? "rgba(79, 70, 229, 0.22)" : "transparent",
+                  color: isActive ? "#fff" : "#9ca3af",
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  transition: "all 0.12s ease",
+                }}
+              >
+                <span>{sTab.label}</span>
+                <span
+                  className="tj-mono"
+                  style={{
+                    fontSize: "10.5px",
+                    background: isActive ? "#4f46e5" : "#1a1f29",
+                    color: isActive ? "#fff" : "#9ca3af",
+                    padding: "1px 5px",
+                    borderRadius: "4px",
+                  }}
+                >
+                  {sTab.count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
         {/* Timeline Entries List with Generous Spacing */}
         {timelineEntries.length > 0 ? (
           <div style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
@@ -1176,6 +1326,27 @@ export function TradersJournal({
                       >
                         {entry.themeTag}
                       </span>
+
+                      {/* Historical Backfill Origin Badge */}
+                      {entry.isHistoricalBackfill && (
+                        <span
+                          style={{
+                            fontSize: "11px",
+                            fontWeight: 600,
+                            padding: "3px 8px",
+                            borderRadius: "5px",
+                            background: "rgba(129, 140, 248, 0.14)",
+                            border: "1px solid rgba(129, 140, 248, 0.3)",
+                            color: "#a5b4fc",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "4px",
+                          }}
+                          title="Extracted from your saved historical trade record"
+                        >
+                          <span>🏛️</span> Historical Trade
+                        </span>
+                      )}
 
                       {/* Trade Connection Badge */}
                       {entry.tradeReference && (
