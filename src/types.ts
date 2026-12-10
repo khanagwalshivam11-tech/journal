@@ -160,6 +160,7 @@ export interface CommandGoal {
   level: PlanLevel;
   title: string;
   description: string;
+  notes?: string;
   category: CommandCategory;
   targetDate: string; // YYYY-MM-DD
   priority: PriorityLevel;
