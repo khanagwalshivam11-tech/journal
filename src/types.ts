@@ -123,3 +123,129 @@ export interface PositiveBehaviorSummary {
   examples: string[];
 }
 
+// ============================================================================
+// COMMAND CENTER TYPES
+// ============================================================================
+
+export type PlanLevel = "year" | "six_month" | "month" | "week";
+
+export type CommandCategory =
+  | "Trading"
+  | "Business"
+  | "Finance"
+  | "Learning"
+  | "Personal Development"
+  | "Other";
+
+export type PriorityLevel = "High" | "Medium" | "Low";
+
+export type IdeaCategory =
+  | "Trading"
+  | "Strategy"
+  | "Business"
+  | "Finance"
+  | "Learning"
+  | "Personal"
+  | "Future Plan"
+  | "Other";
+
+export interface GoalMilestone {
+  id: string;
+  title: string;
+  completed: boolean;
+}
+
+export interface CommandGoal {
+  id: string;
+  level: PlanLevel;
+  title: string;
+  description: string;
+  category: CommandCategory;
+  targetDate: string; // YYYY-MM-DD
+  priority: PriorityLevel;
+  parentGoalId?: string | null; // Links 6M -> 1Y, Month -> 6M/1Y, Week -> Month/6M/1Y
+  milestones: GoalMilestone[];
+  manualProgress: number; // 0-100 fallback when no milestones or children exist
+  completed: boolean;
+  monthKey?: string; // e.g. "2026-12" for Monthly Plan scoping
+  weekStartDate?: string; // e.g. "2026-12-07" for Weekly Plan scoping
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CommandTask {
+  id: string;
+  title: string;
+  description: string;
+  priority: PriorityLevel;
+  dueDate: string; // YYYY-MM-DD
+  completed: boolean;
+  parentGoalId?: string | null; // Can link to Week, Month, Six-Month, or Year goal
+  category: CommandCategory;
+  weekStartDate?: string; // YYYY-MM-DD of Monday
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type CalendarItemKind = "event" | "task" | "reminder";
+
+export interface CalendarEventItem {
+  id: string;
+  title: string;
+  description: string;
+  date: string; // YYYY-MM-DD
+  time?: string; // HH:mm optional (empty = all day)
+  category: CommandCategory;
+  priority: PriorityLevel;
+  kind: CalendarItemKind;
+  completed: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IdeaNote {
+  id: string;
+  title: string;
+  description: string;
+  category: IdeaCategory;
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WeeklyReview {
+  id: string;
+  weekStartDate: string; // YYYY-MM-DD
+  weekEndDate: string; // YYYY-MM-DD
+  planned: string;
+  accomplished: string;
+  incomplete: string;
+  wentWrong: string;
+  improveNextWeek: string;
+  completionRateSnapshot: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MonthlyReview {
+  id: string;
+  monthKey: string; // YYYY-MM
+  plannedVsAchieved: string;
+  completionPct: number;
+  majorAchievements: string;
+  challenges: string;
+  lessonsLearned: string;
+  nextMonthFocus: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CommandCenterData {
+  visionStatement: string;
+  goals: CommandGoal[];
+  tasks: CommandTask[];
+  events: CalendarEventItem[];
+  ideas: IdeaNote[];
+  weeklyReviews: WeeklyReview[];
+  monthlyReviews: MonthlyReview[];
+}

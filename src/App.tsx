@@ -8,6 +8,7 @@ import { ConfirmDeleteModal } from "./components/ConfirmDeleteModal";
 import { PhaseHistory } from "./components/PhaseHistory";
 import { PhasePassedModal, PhaseBreachedBanner } from "./components/PhaseNotificationModals";
 import { TradersJournal } from "./components/TradersJournal";
+import { CommandCenter } from "./components/command-center/CommandCenter";
 import { classifyReflection } from "./utils/reflectionClassifier";
 import { runHistoricalBackfill, BackfillResult } from "./utils/historicalBackfill";
 
@@ -289,7 +290,7 @@ function DonutChart({ wins, losses }: { wins: number; losses: number }) {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<"journal" | "reflections" | "routines">("journal");
+  const [activeTab, setActiveTab] = useState<"journal" | "reflections" | "routines" | "command">("journal");
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
   const [trades, setTrades] = useState<Trade[]>([]);
@@ -1188,6 +1189,28 @@ export default function App() {
               >
                 <span>🥊</span> Daily Routines & Ticks
               </button>
+
+              <button
+                className={`tj-focus-visible`}
+                onClick={() => setActiveTab("command")}
+                style={{
+                  padding: "8px 16px",
+                  borderRadius: "7px",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  border: "none",
+                  cursor: "pointer",
+                  background: activeTab === "command" ? "#4f46e5" : "transparent",
+                  color: activeTab === "command" ? "#fff" : "#9ca3af",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  transition: "all 0.15s ease",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                <span>📋</span> Whiteboard
+              </button>
             </div>
           </div>
         </div>
@@ -1203,9 +1226,11 @@ export default function App() {
       </div>
 
       <div style={{maxWidth:1180, margin:"0 auto", padding:"24px 24px 60px"}}>
-        <DailyQuoteBanner />
+        {activeTab !== "command" && <DailyQuoteBanner />}
 
-        {activeTab === "routines" ? (
+        {activeTab === "command" ? (
+          <CommandCenter />
+        ) : activeTab === "routines" ? (
           <RoutineTracker />
         ) : activeTab === "reflections" ? (
           <TradersJournal
